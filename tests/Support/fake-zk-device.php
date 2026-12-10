@@ -5,7 +5,7 @@
  * setting, read the clock, release the lock, hang up) and writes every lock
  * release to a file so the test can see what "the door" was told.
  *
- *   php fake-zk-device.php <commKey> <logFile> [refuse|old]
+ *   php fake-zk-device.php <commKey> <logFile> [refuse|old|silent]
  *
  * Prints its port on the first line of stdout. Ends by itself after 2 minutes.
  * Never reachable over HTTP: CLI only.
@@ -18,6 +18,7 @@ $key    = (int) ($argv[1] ?? 0);
 $log    = (string) ($argv[2] ?? '');
 $refuse = ($argv[3] ?? '') === 'refuse';
 $old    = ($argv[3] ?? '') === 'old';      // old firmware: short user records, list handed over in one go
+$silent = ($argv[3] ?? '') === 'silent';   // reboots without confirming first
 
 // who is "enrolled": [uid, privilege, device password, name, card, ID number]
 $people = [[1, 14, 'SECRETPW', 'Ada Admin', 5550001, '1001'], [2, 0, '', 'Juan Dela Cruz', 0, '1002'], [3, 0, '', '', 0, '1003']];
@@ -115,11 +116,17 @@ while (time() < $until) {
         } elseif ($h['cmd'] === ZK_CMD_UNLOCK) {
             if ($refuse) { $code = 2001; }
             else { file_put_contents($log, 'unlock ' . unpack('V', $data)[1] . "\n", FILE_APPEND); }
+        } elseif ($h['cmd'] === ZK_CMD_RESTART) {
+            if ($refuse) { $code = 2001; }
+            else {
+                file_put_contents($log, "restart\n", FILE_APPEND);
+                if ($silent) { break; }   // gone before it answers
+            }
         }
 
         $packet = pack('v4', $code, 0, $session, $h['reply']) . $out;
         fwrite($conn, ZK_TCP_MAGIC . pack('V', strlen($packet)) . $packet);
-        if ($h['cmd'] === ZK_CMD_EXIT) { break; }
+        if ($h['cmd'] === ZK_CMD_EXIT || ($h['cmd'] === ZK_CMD_RESTART && $code === ZK_ACK_OK)) { break; }
     }
     fclose($conn);
 }

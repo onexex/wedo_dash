@@ -68,6 +68,7 @@ CREATE TABLE `accessrights` (
   `aftersep` int(11) NOT NULL DEFAULT 1,
   `dbbackup` int(11) NOT NULL DEFAULT 1,
   `doorctl` int(11) NOT NULL DEFAULT 1,
+  `doorrst` int(11) NOT NULL DEFAULT 1,
   `cpoll` int(11) NOT NULL DEFAULT 1,
   `fdetls` int(11) NOT NULL DEFAULT 1,
   `nwblogs` int(11) NOT NULL DEFAULT 1,

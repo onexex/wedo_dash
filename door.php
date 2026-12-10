@@ -2,8 +2,9 @@
 /* ==========================================================================
    door.php  —  Management > Door Control.
    Releases the office door's magnetic lock for a few seconds, shows whether
-   the biometric device behind it is online, and lists who is enrolled on it
-   (add a person, correct a name). Gated by the `doorctl` access right.
+   the biometric device behind it is online (and can restart it), and lists
+   who is enrolled on it (add a person, correct a name). Gated by the
+   `doorctl` access right.
    Rules and the device conversation: includes/door-lib.php.
    Reads and writes: query/door-action.php.
    ========================================================================== */
@@ -22,6 +23,7 @@ try {
 if (!door_can($doorpdo)) { header('location: 404?'); exit(); }
 
 $ready = door_ready($doorpdo);
+$canRestart = door_can_restart($doorpdo);   // its own right (doorrst): not everyone who may unlock may restart
 $cfg   = door_config();
 $log   = $ready ? door_log_rows($doorpdo) : [];
 $boot  = ['endpoint' => 'query/door-action.php', 'token' => door_csrf_token(), 'log' => $log,
@@ -85,6 +87,10 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
       .door-facts:empty{display:none}
       .door-foot{margin-top:auto;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
       .door-checked{font-size:12px;color:var(--text-3)}
+      .door-restart{margin-top:12px;padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface-2)}
+      .door-restart[hidden]{display:none}
+      .door-restart p{margin:0 0 10px;font-size:13px;color:var(--text-2);line-height:1.5}
+      .door-restart__act{display:flex;gap:10px;flex-wrap:wrap}
 
       /* tabs */
       .door-tabs{display:flex;gap:4px;padding:8px 12px 0;border-bottom:1px solid var(--border);overflow-x:auto}
@@ -168,8 +174,21 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
           <dl class="door-facts" id="doorFacts"></dl>
           <div class="door-foot">
             <button type="button" class="wd-btn wd-btn--ghost wd-btn--sm" id="doorRefresh"><i class="fa-solid fa-rotate"></i> Check again</button>
+            <?php if ($canRestart): ?>
+            <button type="button" class="wd-btn wd-btn--ghost wd-btn--sm" id="doorRestart" disabled><i class="fa-solid fa-power-off"></i> <span>Restart device</span></button>
+            <?php endif; ?>
             <span class="door-checked" id="doorChecked"></span>
           </div>
+          <?php if ($canRestart): ?>
+          <div class="door-restart" id="doorRestartAsk" hidden>
+            <p><b>Restart the biometric?</b> Nothing on it is erased, but for about a minute nobody can scan a fingerprint and the door cannot be unlocked from here.</p>
+            <div class="door-restart__act">
+              <button type="button" class="wd-btn wd-btn--danger wd-btn--sm" id="doorRestartYes"><i class="fa-solid fa-power-off"></i> Yes, restart now</button>
+              <button type="button" class="wd-btn wd-btn--ghost wd-btn--sm" id="doorRestartNo">Cancel</button>
+            </div>
+          </div>
+          <p class="door-result" id="doorRestartMsg" hidden role="status" aria-live="polite"></p>
+          <?php endif; ?>
         </section>
       </div>
 
@@ -241,6 +260,8 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
       var state = $('doorState'), pill = $('doorPill'), msg = $('doorMsg'), icon = $('doorIcon'), facts = $('doorFacts');
       var unlock = $('doorUnlock'), confirmBox = $('doorConfirm'), result = $('doorResult'), note = $('doorNote'), hint = $('doorHint');
       var online = false, busy = false, lastCheck = 0, countdown = null;
+      var restartBtn = $('doorRestart'), restartAsk = $('doorRestartAsk'), restartMsg = $('doorRestartMsg');
+      var waiting = 0, waitTimer = null;   // checks left while a restarted device starts up again
 
       function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML.replace(/"/g, '&quot;'); }
 
@@ -285,11 +306,28 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
         if (d.seconds) { boot.seconds = d.seconds; $('doorSecs').textContent = d.seconds; }
         $('doorChecked').textContent = 'Checked ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
         unlock.disabled = !online || busy;
+        if (restartBtn) { restartBtn.disabled = !online || busy; if (!online) { restartAsk.hidden = true; } }
         hint.hidden = online;
         hint.textContent = 'Unlocking is available when the device is online.';
         enrBtn.disabled = !online; $('doorAddOpen').disabled = !online || !loaded;
         if (online && !was && !loaded) { loadEnrolled(); }
         if (!online && !loaded) { $('doorEnrEmpty').textContent = 'The list appears once the device is online.'; }
+
+        // just restarted: "offline" is expected for a while, keep looking until it answers
+        clearTimeout(waitTimer);
+        if (waiting && online) { waiting = 0; say(restartMsg, true, 'The device is back online.'); }
+        if (waiting) {
+          state.setAttribute('data-state', 'error');
+          pill.className = 'wd-pill wd-pill--warn'; pill.textContent = 'Restarting…';
+          icon.className = 'fa-solid fa-rotate fa-spin';
+          msg.textContent = 'The device is starting up again. Checking every 15 seconds.';
+          hint.textContent = 'Unlocking is available again once the device is back.';
+          waitTimer = setTimeout(function () {
+            waiting--;
+            if (!waiting) { say(restartMsg, false, 'The device has not come back yet. Press Check again in a moment; if it stays offline, look at the device itself.'); }
+            check();
+          }, 15000);
+        }
       }
 
       function check() {
@@ -297,7 +335,7 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
         state.setAttribute('data-state', 'checking');
         pill.className = 'wd-pill'; pill.textContent = 'Checking…';
         icon.className = 'fa-solid fa-spinner fa-spin'; msg.textContent = 'Asking the device.';
-        unlock.disabled = true;
+        unlock.disabled = true; if (restartBtn) { restartBtn.disabled = true; }
         post({ action: 'status' }, function (j) {
           if (j.status !== 'ok') { showDevice({ state: 'error', msg: j.msg }); return; }
           showDevice(j.device); showLog(j.log);
@@ -336,6 +374,30 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
         });
       });
 
+      /* ---------------------------------------------------------- restart (only drawn for people with the doorrst right) */
+      if (restartBtn) {
+      restartBtn.addEventListener('click', function () { restartMsg.hidden = true; restartAsk.hidden = false; $('doorRestartYes').focus(); });
+      $('doorRestartNo').addEventListener('click', function () { restartAsk.hidden = true; restartBtn.focus(); });
+      $('doorRestartYes').addEventListener('click', function () {
+        if (busy) { return; }
+        busy = true; restartAsk.hidden = true; restartBtn.disabled = true; unlock.disabled = true;
+        restartBtn.querySelector('span').textContent = 'Restarting…';
+        post({ action: 'restart' }, function (j) {
+          busy = false;
+          restartBtn.querySelector('span').textContent = 'Restart device';
+          if (j.log) { showLog(j.log); }
+          if (j.status !== 'ok') {
+            say(restartMsg, false, j.msg || 'The device was not restarted.');
+            restartBtn.disabled = !online; unlock.disabled = !online;
+            return;
+          }
+          say(restartMsg, true, j.msg);
+          waiting = 8;   // two minutes of looking
+          showDevice({ state: 'offline', msg: '' });
+        });
+      });
+      }
+
       /* ---------------------------------------------------------- tabs */
       var tabs = [['doorTabPeople', 'doorPanelPeople'], ['doorTabLog', 'doorPanelLog']];
       function pick(i, focus) {
@@ -354,7 +416,7 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
       });
 
       /* ---------------------------------------------------------- activity */
-      var WHAT = { add: ['Person added', 'Person not added'], rename: ['Name changed', 'Name not changed'] };
+      var WHAT = { add: ['Person added', 'Person not added'], rename: ['Name changed', 'Name not changed'], restart: ['Device restarted', 'Restart failed'] };
       function showLog(rows) {
         $('doorLog').innerHTML = rows.length ? rows.map(function (r) {
           var what;
@@ -365,7 +427,7 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
                         : '<span class="wd-pill wd-pill--danger">Unlock failed</span><span class="door-why">' + esc(r.detail) + '</span>';
           }
           return '<tr><td>' + esc(r.at) + '</td><td>' + esc(r.who) + '</td><td>' + what + '</td><td class="door-hide-sm">' + esc(r.note) + '</td></tr>';
-        }).join('') : '<tr><td colspan="4" class="door-empty">Nothing yet. Unlocks, added people and name changes will show here.</td></tr>';
+        }).join('') : '<tr><td colspan="4" class="door-empty">Nothing yet. Unlocks, restarts, added people and name changes will show here.</td></tr>';
       }
 
       /* ---------------------------------------------------------- enrolled people */

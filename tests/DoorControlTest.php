@@ -84,6 +84,12 @@ final class DoorControlTest extends AppTestCase
         return [$res['status'], json_decode($res['body'], true) ?? []];
     }
 
+    private function grantRestart(string $emp): void
+    {
+        $this->grant($emp);
+        self::db()->prepare("UPDATE accessrights SET doorrst = 2 WHERE EmpID = ?")->execute([$emp]);
+    }
+
     private function log(): array
     {
         return $this->rows("SELECT EmpID, Result, Detail, Note, Seconds, IP FROM door_log ORDER BY id");
@@ -450,6 +456,100 @@ final class DoorControlTest extends AppTestCase
         $this->assertSame(['failed', 'failed'], array_column($log, 'Result'));
         $this->assertStringContainsString('Comm Key', $log[0]['Detail']);
         $this->assertStringContainsString('refused', $log[1]['Detail']);
+    }
+
+    // ------------------------------------------------------------------ restart
+
+    public function testRestartRebootsTheDeviceAndLogsWho(): void
+    {
+        $this->device();
+        $this->grantRestart(self::EMP);
+        $body = $this->request('door.php', [], [], $this->as(self::EMP))['body'];
+        $this->assertNotNull($this->dom($body)->query("//button[@id='doorRestart' and @disabled]")->item(0), 'Restart waits for the device');
+        $this->assertNotNull($this->dom($body)->query("//div[@id='doorRestartAsk' and @hidden]//button[@id='doorRestartYes']")->item(0), 'and asks first');
+
+        [$code, $j] = $this->act($this->as(self::EMP), ['action' => 'restart']);
+        $this->assertSame(200, $code);
+        $this->assertStringContainsString('is restarting', $j['msg']);
+        $this->assertSame(['restart'], $this->released(), 'a restart, and no lock release');
+        $this->assertSame([['EmpID' => self::EMP, 'Action' => 'restart', 'Result' => 'ok', 'Detail' => null, 'IP' => '198.51.100.7']],
+                          $this->rows("SELECT EmpID, Action, Result, Detail, IP FROM door_log"));
+        $this->assertSame('restart', $j['log'][0]['action']);
+        $this->assertSame('Juan Dela Cruz', $j['log'][0]['who']);
+
+        // it is still starting up: nobody restarts it again straight away
+        $this->grantRestart(self::ADMIN);
+        [$code, $j] = $this->act($this->as(self::ADMIN), ['action' => 'restart']);
+        $this->assertSame(422, $code);
+        $this->assertStringContainsString('restarted a moment ago', $j['msg']);
+        $this->assertCount(1, $this->released());
+
+        // a restart is not an unlock: the door can still be opened once it is back
+        $this->assertSame(200, $this->act($this->as(self::EMP), ['action' => 'unlock'])[0]);
+    }
+
+    public function testRestartNeedsTheRightAndSaysWhenItDidNotHappen(): void
+    {
+        $this->device(1111);   // wrong Comm Key
+        $this->assertSame(401, $this->act(null, ['action' => 'restart'])[0]);
+        $this->assertSame(403, $this->act($this->as(self::ADMIN), ['action' => 'restart'])[0]);
+        $this->grantRestart(self::ADMIN);
+        $this->assertSame(419, $this->act($this->as(self::ADMIN), ['action' => 'restart'], 'not-the-token')[0]);
+
+        [$code, $j] = $this->act($this->as(self::ADMIN), ['action' => 'restart']);
+        $this->assertSame(422, $code);
+        $this->assertStringContainsString('NOT restarted', $j['msg']);
+        proc_terminate($this->device); proc_close($this->device); $this->device = null;
+
+        $this->device(self::KEY, 'refuse');   // the device itself says no
+        [$code, $j] = $this->act($this->as(self::ADMIN), ['action' => 'restart']);
+        $this->assertSame(422, $code);
+        $this->assertStringContainsString('NOT restarted', $j['msg']);
+        $this->assertSame([], $this->released());
+
+        $log = $this->rows("SELECT Action, Result, Detail FROM door_log ORDER BY id");
+        $this->assertSame(['restart', 'restart'], array_column($log, 'Action'));
+        $this->assertSame(['failed', 'failed'], array_column($log, 'Result'));
+        $this->assertStringContainsString('Comm Key', $log[0]['Detail']);
+        $this->assertStringContainsString('refused', $log[1]['Detail']);
+    }
+
+    /** Restart is its own right: Door Control alone unlocks but cannot restart, and the restart right alone opens nothing. */
+    public function testRestartHasItsOwnRightOnTopOfDoorControl(): void
+    {
+        $this->device();
+        $this->grant(self::ADMIN);   // Door Control only
+        [$code, $j] = $this->act($this->as(self::ADMIN), ['action' => 'restart']);
+        $this->assertSame(403, $code);
+        $this->assertStringContainsString('restart', $j['msg']);
+        $body = $this->request('door.php', [], [], $this->as(self::ADMIN))['body'];
+        $this->assertNoPhpErrors($body);
+        $this->assertNull($this->dom($body)->query("//*[@id='doorRestart' or @id='doorRestartYes']")->item(0), 'no Restart button without the right');
+        $this->assertSame(200, $this->act($this->as(self::ADMIN), ['action' => 'unlock'])[0], 'unlocking still works');
+
+        // the restart right without Door Control: the page and every action stay closed
+        self::db()->prepare("UPDATE accessrights SET doorrst = 2 WHERE EmpID = ?")->execute([self::EMP]);
+        $this->assertSame(403, $this->act($this->as(self::EMP), ['action' => 'restart'])[0]);
+        $this->assertSame(302, $this->request('door.php', [], [], $this->as(self::EMP))['status']);
+        $this->assertSame(['unlock 50'], $this->released(), 'no restart reached the device');
+        $this->assertSame([], $this->rows("SELECT id FROM door_log WHERE Action = 'restart'"));
+
+        // switched on like any other right, and marked sensitive
+        $rights = $this->request('searchaccessrights.php', ['q' => self::EMP], [], $this->asAdmin())['body'];
+        $this->assertNotNull($this->dom($rights)->query("//*[@data-sensitive='1' and (@id='doorrst' or .//*[@id='doorrst'])]")->item(0));
+    }
+
+    public function testRestartCountsWhenTheDeviceGoesDownWithoutConfirming(): void
+    {
+        $this->device(self::KEY, 'silent');
+        $this->grantRestart(self::ADMIN);
+        [$code, $j] = $this->act($this->as(self::ADMIN), ['action' => 'restart']);
+        $this->assertSame(200, $code);
+        $this->assertStringContainsString('without confirming', $j['msg']);
+        $this->assertSame(['restart'], $this->released());
+        $row = $this->row("SELECT Result, Detail FROM door_log WHERE Action = 'restart'");
+        $this->assertSame('ok', $row['Result']);
+        $this->assertStringContainsString('without confirming', $row['Detail']);
     }
 
     // ------------------------------------------------------------------ protocol
