@@ -15,14 +15,16 @@
  * git or the database. Env WEDO_DOOR_HOST / WEDO_DOOR_PORT / WEDO_DOOR_KEY /
  * WEDO_DOOR_SECONDS win over the file (tests point them at a fake device).
  *
- * Five things are asked of the device: "who are you" (serial, name, clock),
+ * Six things are asked of the device: "who are you" (serial, name, clock),
  * "who is enrolled" (ID number, name, role — never their device passwords,
  * cards or fingerprints), "release the lock for N seconds", "correct this
- * person's name" and "add this person" (ID + name; the fingerprint is scanned
- * at the device). Nothing else is written to the device, nobody is removed
- * from it, and its attendance logs are not read.
+ * person's name", "add this person" (ID + name; the fingerprint is scanned
+ * at the device) and "restart yourself" (a reboot: nothing on it is erased;
+ * only for people who also hold the `doorrst` right).
+ * Nothing else is written to the device, nobody is removed from it, and its
+ * attendance logs are not read.
  *
- * Used by: door.php (the page), query/door-action.php (status + unlock)
+ * Used by: door.php (the page), query/door-action.php (status + unlock + restart)
  * ========================================================================== */
 
 require_once __DIR__ . '/bot-guard.php';   // wd_local_config(), wd_client_ip()
@@ -33,10 +35,12 @@ const DOOR_SECONDS      = 5;     // how long the lock stays released
 const DOOR_SECONDS_MAX  = 15;
 const DOOR_TIMEOUT      = 4;     // seconds to wait for the device before calling it offline
 const DOOR_UNLOCK_GAP   = 3;     // seconds between two unlocks by the same person (double taps)
+const DOOR_RESTART_GAP  = 120;   // seconds between two restarts, whoever asks: it is still starting up
 
 /* ZK protocol */
 const ZK_CMD_CONNECT     = 1000;
 const ZK_CMD_EXIT        = 1001;
+const ZK_CMD_RESTART     = 1004;
 const ZK_CMD_AUTH        = 1102;
 const ZK_CMD_OPTIONS_RRQ = 11;
 const ZK_CMD_UNLOCK      = 31;
@@ -67,6 +71,24 @@ function door_can(PDO $pdo, ?string $me = null): bool
     if ($me === '' || $me === '0') { return false; }
     try {
         $st = $pdo->prepare("SELECT doorctl FROM accessrights WHERE EmpID = :id");
+        $st->execute([':id' => $me]);
+        return (int) $st->fetchColumn() === 2;
+    } catch (Throwable $e) {
+        return false;   // column not there yet
+    }
+}
+
+/**
+ * Whether the signed-in user may also restart the device: its own right,
+ * `doorrst` (sql/2026-12-10-add-door-restart.sql; nobody by default), on top
+ * of `doorctl`. False until that migration has run.
+ */
+function door_can_restart(PDO $pdo, ?string $me = null): bool
+{
+    $me = $me ?? (string) ($_SESSION['id'] ?? '');
+    if (!door_can($pdo, $me)) { return false; }
+    try {
+        $st = $pdo->prepare("SELECT doorrst FROM accessrights WHERE EmpID = :id");
         $st->execute([':id' => $me]);
         return (int) $st->fetchColumn() === 2;
     } catch (Throwable $e) {
@@ -226,6 +248,26 @@ final class DoorDevice
         if ($r['code'] !== ZK_ACK_OK) { throw new DoorException('refused', 'The device refused to release the lock (code ' . $r['code'] . ').'); }
     }
 
+    /**
+     * Reboot the device (same as switching it off and on: people, fingerprints
+     * and settings stay). True when the device confirmed before going down,
+     * false when it took the command and hung up without a word. Throws
+     * DoorException('refused') when it says no. The line is gone afterwards.
+     */
+    public function restart(): bool
+    {
+        $this->write(ZK_CMD_RESTART);
+        try {
+            $r = $this->receive();
+        } catch (DoorException $e) {
+            $r = null;   // already rebooting
+        }
+        if ($r && $r['code'] !== ZK_ACK_OK) { throw new DoorException('refused', 'The device refused to restart (code ' . $r['code'] . ').'); }
+        @fclose($this->sock);   // no goodbye: it is no longer listening
+        $this->sock = null;
+        return $r !== null;
+    }
+
     public function close(): void
     {
         if (!$this->sock) { return; }
@@ -380,6 +422,13 @@ final class DoorDevice
     /** Send one command, wait for its reply: ['code', 'session', 'data']. */
     private function send(int $cmd, string $data = ''): array
     {
+        $this->write($cmd, $data);
+        return $this->receive();
+    }
+
+    /** Send one command without waiting for the reply. */
+    private function write(int $cmd, string $data = ''): void
+    {
         // the checksum covers the header as it stood BEFORE the reply counter moves on
         $sum = zk_checksum(pack('v4', $cmd, 0, $this->session, $this->reply) . $data);
         $this->reply++;
@@ -387,7 +436,6 @@ final class DoorDevice
         $packet = pack('v4', $cmd, $sum, $this->session, $this->reply) . $data;
         $frame  = ZK_TCP_MAGIC . pack('V', strlen($packet)) . $packet;
         if (@fwrite($this->sock, $frame) !== strlen($frame)) { throw new DoorException('offline', 'The connection to the device dropped.'); }
-        return $this->receive();
     }
 
     /** The next packet from the device: ['code', 'session', 'data']. */
@@ -549,7 +597,7 @@ function door_rename(PDO $pdo, string $actor, int $uid, string $userId, string $
     return ['ok' => true, 'msg' => 'Name changed on the device.', 'name' => $name];
 }
 
-/** Write one try to door_log ($action: unlock | rename | add). */
+/** Write one try to door_log ($action: unlock | rename | add | restart). */
 function door_log_add(PDO $pdo, string $actor, string $result, string $detail, string $note, int $seconds, string $action = 'unlock'): void
 {
     $now = (new DateTimeImmutable('now', new DateTimeZone('Asia/Manila')))->format('Y-m-d H:i:s');
@@ -592,6 +640,38 @@ function door_unlock(PDO $pdo, string $actor, string $note = ''): array
     return ['ok' => true, 'msg' => 'Unlocked for ' . $c['seconds'] . ' seconds.', 'seconds' => $c['seconds']];
 }
 
+/**
+ * Reboot the device and log it either way. Nothing on the device is erased,
+ * but nobody can scan a finger (or unlock from here) until it is back up,
+ * about a minute. ['ok' => bool, 'msg']
+ */
+function door_restart(PDO $pdo, string $actor): array
+{
+    $c = door_config();
+    if (!$c) { return ['ok' => false, 'msg' => 'No door device is set up on this server yet.']; }
+
+    // it is still starting up from the last one: a second restart only makes the wait longer
+    $at = $pdo->query("SELECT CreatedAt FROM door_log WHERE Action = 'restart' AND Result = 'ok' ORDER BY id DESC LIMIT 1")->fetchColumn();
+    $tz = new DateTimeZone('Asia/Manila');
+    if ($at && (new DateTimeImmutable('now', $tz))->getTimestamp() - (new DateTimeImmutable($at, $tz))->getTimestamp() < DOOR_RESTART_GAP) {
+        return ['ok' => false, 'msg' => 'The device was restarted a moment ago and is still starting up. Give it two minutes.'];
+    }
+
+    try {
+        $dev = new DoorDevice($c['host'], $c['port'], $c['key']);
+        $dev->connect();
+        $confirmed = $dev->restart();
+    } catch (DoorException $e) {
+        $why = $e->kind === 'auth' ? 'The device rejected the Comm Key.' : $e->getMessage();
+        door_log_add($pdo, $actor, 'failed', $why, '', 0, 'restart');
+        return ['ok' => false, 'msg' => 'The device was NOT restarted. ' . $why];
+    }
+    door_log_add($pdo, $actor, 'ok', $confirmed ? '' : 'Sent; the device hung up without confirming', '', 0, 'restart');
+    return ['ok' => true, 'msg' => $confirmed
+        ? 'The device is restarting. It should be back in about a minute.'
+        : 'The restart was sent, but the device hung up without confirming. It should be back in about a minute.'];
+}
+
 /** The latest tries, newest first, with the person's name. */
 function door_log_rows(PDO $pdo, int $limit = 30): array
 {
@@ -602,7 +682,7 @@ function door_log_rows(PDO $pdo, int $limit = 30): array
     $out = [];
     foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) {
         $out[] = ['id' => (int) $r['id'], 'who' => $r['name'] !== '' ? $r['name'] : $r['EmpID'], 'ok' => $r['Result'] === 'ok',
-                  'action' => in_array($r['Action'], ['rename', 'add'], true) ? $r['Action'] : 'unlock', 'detail' => (string) $r['Detail'], 'note' => (string) $r['Note'], 'seconds' => (int) $r['Seconds'],
+                  'action' => in_array($r['Action'], ['rename', 'add', 'restart'], true) ? $r['Action'] : 'unlock', 'detail' => (string) $r['Detail'], 'note' => (string) $r['Note'], 'seconds' => (int) $r['Seconds'],
                   'at' => date('M j, Y g:i:s A', strtotime($r['CreatedAt']))];
     }
     return $out;
