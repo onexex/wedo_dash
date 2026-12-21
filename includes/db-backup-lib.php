@@ -17,8 +17,18 @@
  * kept; env WEDO_BACKUP_DIR moves the folder (tests).
  * The file restores with phpMyAdmin > Import or `mysql db < file.sql`.
  *
+ * Automatic daily backup (switched on from the page, off by default): cron runs
+ * tools/dbbackup-daily.php once a day (tools/dbbackup-gdrive.md); if it misses a
+ * day, the first page load after dbb_auto_hour() (anyone's) asks
+ * query/dbbackup-auto.php for it in the background. Either way dbb_auto_run()
+ * makes it at most once a day. Every backup, manual or automatic, is also
+ * uploaded to Google Drive when one is connected (includes/gdrive-lib.php).
+ * The page's settings (daily on/off, the Drive connection, what was uploaded)
+ * live in uploads/backups/settings.json, beside the backups.
+ *
  * Used by: dbbackup.php (the page), query/dbbackup-download.php (make + download),
- *          query/dbbackup-file.php (download a kept copy)
+ *          query/dbbackup-file.php (download a kept copy), query/dbbackup-auto.php
+ *          + tools/dbbackup-daily.php (the daily backup), query/dbbackup-gdrive.php
  * ========================================================================== */
 
 require_once __DIR__ . '/bot-guard.php';   // wd_local_config()
@@ -27,6 +37,8 @@ const DBB_INSERT_ROWS  = 500;       // rows per INSERT statement ...
 const DBB_INSERT_BYTES = 262144;    // ... or ~256 KB, whichever comes first (well under a 1 MB max_allowed_packet)
 const DBB_LOG_PREFIX   = 'Database backup';
 const DBB_KEEP         = 10;        // kept copies on the server (older ones are deleted after each backup)
+const DBB_AUTO_HOUR    = 1;         // the daily backup is due from 1:00 AM Manila
+const DBB_AUTO_ID      = 'auto';    // dars.EMPID of the daily backup's log lines
 
 /** Whether $me holds the `dbbackup` right. False until the migration has run. */
 function dbb_can_backup(PDO $pdo, string $me): bool
@@ -77,22 +89,25 @@ function dbb_summary(PDO $pdo): array
 }
 
 /**
- * Recent backups from the activity log, newest first: the ones made ("downloaded:"
- * and "FAILED:" lines), not re-downloads of a kept copy. Each row also says
- * whether its file is still on the server ('file' = name, 'kept' = bool, 'bytes').
+ * Recent backups from the activity log, newest first: the ones made ("downloaded:",
+ * "automatic:" and "FAILED:" lines), not re-downloads of a kept copy. Each row also
+ * says whether its file is still on the server ('file' = name, 'kept' = bool, 'bytes')
+ * and whether the daily backup made it ('auto').
  */
 function dbb_recent(PDO $pdo, int $limit = 10, ?string $dir = null): array
 {
     $st = $pdo->prepare("SELECT d.EMPID, d.EmpActivity, d.DarDateTime,
                                 TRIM(CONCAT(COALESCE(e.EmpFN, ''), ' ', COALESCE(e.EmpLN, ''))) AS name
                            FROM dars d LEFT JOIN employees e ON e.EmpID = d.EMPID
-                          WHERE d.EmpActivity LIKE :made OR d.EmpActivity LIKE :failed
+                          WHERE d.EmpActivity LIKE :made OR d.EmpActivity LIKE :auto OR d.EmpActivity LIKE :failed
                           ORDER BY d.DarDateTime DESC, d.DARSID DESC
                           LIMIT " . max(1, $limit));
-    $st->execute([':made' => DBB_LOG_PREFIX . ' downloaded:%', ':failed' => DBB_LOG_PREFIX . ' FAILED:%']);
+    $st->execute([':made' => DBB_LOG_PREFIX . ' downloaded:%', ':auto' => DBB_LOG_PREFIX . ' automatic:%',
+                  ':failed' => DBB_LOG_PREFIX . ' FAILED:%']);
     $rows = $st->fetchAll(PDO::FETCH_ASSOC);
     $dir  = $dir ?? dbb_dir();
     foreach ($rows as &$r) {
+        $r['auto']   = $r['EMPID'] === DBB_AUTO_ID;
         $r['failed'] = stripos($r['EmpActivity'], 'FAILED') !== false;
         $r['file']   = trim((string) preg_replace('/^.*?:\s*/', '', $r['EmpActivity']));
         $path        = dbb_file_path($r['file'], $dir);
@@ -188,6 +203,170 @@ function dbb_log(PDO $pdo, string $me, string $activity): void
     $pdo->prepare("INSERT INTO dars (EmpID, EmpActivity, DarDateTime) VALUES (:id, :act, :at)")
         ->execute([':id' => $me, ':act' => mb_substr($activity, 0, 250),
                    ':at' => (new DateTimeImmutable('now', new DateTimeZone('Asia/Manila')))->format('Y-m-d H:i:s')]);
+}
+
+/* ------------------------------------------------------------- settings */
+
+/** The page's saved settings (uploads/backups/settings.json): [] until something is saved. */
+function dbb_settings(?string $dir = null): array
+{
+    $raw = @file_get_contents(($dir ?? dbb_dir()) . '/settings.json');
+    $v   = is_string($raw) ? json_decode($raw, true) : null;
+    return is_array($v) ? $v : [];
+}
+
+/**
+ * Change the settings: $fn gets the current array and returns the new one. Locked,
+ * so two requests changing different things at once both keep their change.
+ * Returns the new settings.
+ */
+function dbb_settings_update(callable $fn, ?string $dir = null): array
+{
+    $dir  = $dir ?? dbb_dir();
+    $lock = @fopen($dir . '/settings.lock', 'c');
+    if ($lock) { flock($lock, LOCK_EX); }
+    try {
+        $new = $fn(dbb_settings($dir));
+        $tmp = $dir . '/settings.json.' . bin2hex(random_bytes(4));
+        if (@file_put_contents($tmp, json_encode($new, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)) === false
+            || !@rename($tmp, $dir . '/settings.json')) {
+            @unlink($tmp);
+            throw new RuntimeException('The backup folder is not writable, so the setting could not be saved.');
+        }
+        return $new;
+    } finally {
+        if ($lock) { flock($lock, LOCK_UN); fclose($lock); }
+    }
+}
+
+/* -------------------------------------------------------------- make one */
+
+/**
+ * Make one backup into $dir/$file (written as .part, renamed once complete, then
+ * the old ones are pruned). $echo, if given, also gets every gzipped byte, as the
+ * download streams them. Returns ['ok' => complete dump, 'kept' => the file is in
+ * the folder]. A failed dump is never kept (its bytes say BACKUP INCOMPLETE).
+ */
+function dbb_make(PDO $dump, string $dbName, string $dir, string $file, ?callable $echo = null): array
+{
+    $part = "$dir/$file.part";
+    $keep = @fopen($part, 'xb');   // false: folder not writable (the download still streams)
+
+    $gz  = deflate_init(ZLIB_ENCODING_GZIP, ['level' => 6]);
+    $buf = '';
+    $out = function (string $bytes) use ($keep, $echo) {
+        if ($echo) { $echo($bytes); }
+        if ($keep) { fwrite($keep, $bytes); }
+    };
+    $write = function (string $chunk) use ($gz, &$buf, $out, $echo) {
+        $buf .= $chunk;
+        if (strlen($buf) >= 262144) {   // compress (+ send) in ~256 KB steps
+            $out(deflate_add($gz, $buf, ZLIB_NO_FLUSH));
+            $buf = '';
+            if ($echo) { flush(); }
+        }
+    };
+
+    $ok = true;
+    try {
+        dbb_dump($dump, $write, $dbName);
+    } catch (Throwable $e) {
+        // the start is written already: say so inside the file, which then has no "Dump completed" line
+        $ok = false;
+        $write("\n-- !!! BACKUP INCOMPLETE — the database reported an error. Do not use this file.\n");
+    }
+    $out(deflate_add($gz, $buf, ZLIB_FINISH));
+    if ($echo) { flush(); }
+
+    $kept = false;
+    if ($keep) {
+        fclose($keep);
+        if ($ok && @rename($part, "$dir/$file")) {   // a complete backup, now re-downloadable from the page
+            $kept = true;
+            dbb_prune($dir);
+        } else {
+            @unlink($part);                          // an incomplete one is never offered again
+        }
+    }
+    return ['ok' => $ok, 'kept' => $kept];
+}
+
+/* ------------------------------------------------------- the daily backup */
+
+/** From what hour (Manila) the daily backup is due: env WEDO_BACKUP_AUTO_HOUR, config 'backup_auto_hour', else DBB_AUTO_HOUR. */
+function dbb_auto_hour(): int
+{
+    $env = getenv('WEDO_BACKUP_AUTO_HOUR');
+    $h   = ($env !== false && $env !== '') ? $env : (wd_local_config()['backup_auto_hour'] ?? DBB_AUTO_HOUR);
+    return min(23, max(0, (int) $h));
+}
+
+/** Whether the daily backup is switched on. */
+function dbb_auto_on(array $settings): bool
+{
+    return !empty($settings['auto']['on']);
+}
+
+/** Whether the daily backup should be made now: switched on, not made today, and (for a page load) past its hour. */
+function dbb_auto_due(array $settings, ?DateTimeImmutable $now = null, bool $anyHour = false): bool
+{
+    $now = $now ?? new DateTimeImmutable('now', new DateTimeZone('Asia/Manila'));
+    return dbb_auto_on($settings)
+        && ($settings['auto']['last'] ?? '') !== $now->format('Y-m-d')
+        && ($anyHour || (int) $now->format('G') >= dbb_auto_hour());
+}
+
+/**
+ * The daily backup: made at most once a day, however many cron runs and page
+ * loads ask. $db = ['host' =>, 'user' =>, 'pass' =>, 'name' =>]. $via 'cron'
+ * ignores the hour (cron picks the time), 'page' waits for dbb_auto_hour().
+ * Then any backup not yet on Google Drive goes up (when one is connected).
+ * Returns ['status' => off|done|early|busy|made|failed, 'file' => ?, 'drive' => gdr_sync() result or null].
+ */
+function dbb_auto_run(PDO $pdo, array $db, string $via, ?string $dir = null): array
+{
+    $dir = $dir ?? dbb_dir();
+    $now = new DateTimeImmutable('now', new DateTimeZone('Asia/Manila'));
+    $s   = dbb_settings($dir);
+    if (!dbb_auto_on($s))                         { return ['status' => 'off',  'file' => null, 'drive' => null]; }
+    if (!dbb_auto_due($s, $now, true))            { return ['status' => 'done', 'file' => null, 'drive' => null]; }
+    if (!dbb_auto_due($s, $now, $via === 'cron')) { return ['status' => 'early', 'file' => null, 'drive' => null]; }
+    if (!function_exists('deflate_init'))         { return ['status' => 'failed', 'file' => null, 'drive' => null]; }   // no zlib
+
+    $lock = @fopen($dir . '/auto.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+        if ($lock) { fclose($lock); }
+        return ['status' => 'busy', 'file' => null, 'drive' => null];
+    }
+    try {
+        // another run may have finished between the first look and the lock
+        if (!dbb_auto_due(dbb_settings($dir), $now, true)) { return ['status' => 'done', 'file' => null, 'drive' => null]; }
+        // today's attempt is recorded first: a failure is not retried on every page load
+        dbb_settings_update(function ($s) use ($now, $via) {
+            $s['auto']['last'] = $now->format('Y-m-d');
+            $s['auto']['via']  = $via;
+            return $s;
+        }, $dir);
+
+        @set_time_limit(0);
+        $file = dbb_unused_name(dbb_filename($db['name']), $dir);
+        dbb_log($pdo, DBB_AUTO_ID, DBB_LOG_PREFIX . " automatic: $file");
+        $made = dbb_make(dbb_connect($db['host'], $db['user'], $db['pass'], $db['name']), $db['name'], $dir, $file);
+        if (!$made['ok'] || !$made['kept']) {
+            dbb_log($pdo, DBB_AUTO_ID, DBB_LOG_PREFIX . " FAILED: $file");
+            return ['status' => 'failed', 'file' => $file, 'drive' => null];
+        }
+    } catch (Throwable $e) {
+        error_log('[wedo backup auto] ' . $e->getMessage());
+        if (isset($file)) { try { dbb_log($pdo, DBB_AUTO_ID, DBB_LOG_PREFIX . " FAILED: $file"); } catch (Throwable $ignored) {} }
+        return ['status' => 'failed', 'file' => $file ?? null, 'drive' => null];
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+
+    require_once __DIR__ . '/gdrive-lib.php';
+    return ['status' => 'made', 'file' => $file, 'drive' => gdr_sync($pdo, $dir)];
 }
 
 /* ------------------------------------------------------------------ the dump */
