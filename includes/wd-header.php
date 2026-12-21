@@ -186,6 +186,22 @@ if (($_SESSION['wd_sub_day'] ?? '') !== date('Y-m-d') && (int) date('G') >= SUB_
     });
 }
 
+/* The daily database backup, if it is switched on and the cron has not made it
+   today: the first page load after its hour (anyone's) asks for it in the
+   background (query/dbbackup-auto.php), so this page never waits for it. Looked
+   at once per session a day, after the hour; dbb_auto_run() makes it once a day. */
+$wdDbbKick = false;
+if (($_SESSION['wd_dbb_day'] ?? '') !== date('Y-m-d')) {
+    require_once __DIR__ . '/db-backup-lib.php';
+    if ((int) date('G') >= dbb_auto_hour()) {
+        $_SESSION['wd_dbb_day'] = date('Y-m-d');
+        try { $wdDbbKick = dbb_auto_due(dbb_settings()); } catch (Throwable $wdErr) { error_log('[wedo backup auto] ' . $wdErr->getMessage()); }
+    }
+}
+if ($wdDbbKick) {
+    echo '<script>try{navigator.sendBeacon?navigator.sendBeacon("query/dbbackup-auto.php"):fetch("query/dbbackup-auto.php",{method:"POST",keepalive:true});}catch(e){}</script>';
+}
+
 $wd_active = $wd_active ?? '';
 function wd_on($k, $a) { return $k === $a ? ' is-active' : ''; }
 function wd_can($ar, $k) { return isset($ar[$k]) && $ar[$k] == 2; }

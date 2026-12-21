@@ -9,7 +9,8 @@
    here, the page is not the guard. Built and gzipped on the fly straight to
    the browser, and the same bytes are kept in uploads/backups/ (the last
    dbb_keep() of them) so the page can offer the file again later. Every
-   download goes to dars.
+   download goes to dars. With Google Drive connected, the kept copy is then
+   uploaded there too (includes/gdrive-lib.php).
    ========================================================================== */
 if (session_status() === PHP_SESSION_NONE) { session_start(); }
 date_default_timezone_set("Asia/Manila");
@@ -60,10 +61,6 @@ $dir  = dbb_dir();
 $file = dbb_unused_name(dbb_filename($db), $dir);
 dbb_log($pdo, $me, DBB_LOG_PREFIX . " downloaded: $file");
 
-// the kept copy is written as .part and renamed once the dump is complete
-$part = "$dir/$file.part";
-$keep = @fopen($part, 'xb');   // false: folder not writable — still stream the download
-
 // stream: no time limit, no PHP/zlib output buffering in the way; the server
 // copy finishes even if the browser gives up part-way
 @set_time_limit(0);
@@ -79,39 +76,19 @@ header('X-Content-Type-Options: nosniff');
 $nonce = preg_replace('/[^A-Za-z0-9]/', '', (string) ($_POST['dl'] ?? ''));
 if ($nonce !== '') { setcookie('dbb_dl', substr($nonce, 0, 32), ['path' => '/', 'samesite' => 'Lax']); }
 
-$gz  = deflate_init(ZLIB_ENCODING_GZIP, ['level' => 6]);
-$buf = '';
-$out = function (string $bytes) use ($keep) {
-    echo $bytes;
-    if ($keep) { fwrite($keep, $bytes); }
-};
-$write = function (string $chunk) use ($gz, &$buf, $out) {
-    $buf .= $chunk;
-    if (strlen($buf) >= 262144) {   // compress + send in ~256 KB steps
-        $out(deflate_add($gz, $buf, ZLIB_NO_FLUSH));
-        $buf = '';
-        flush();
-    }
-};
-
-$ok = true;
-try {
-    $done = dbb_dump($dump, $write, $db);
-} catch (Throwable $e) {
-    // headers are gone already: say so inside the file, which then has no "Dump completed" line
-    $ok = false;
-    $write("\n-- !!! BACKUP INCOMPLETE — the database reported an error. Do not use this file.\n");
+// the same bytes go to the browser and to uploads/backups/ (kept once complete)
+$made = dbb_make($dump, $db, $dir, $file, function (string $bytes) { echo $bytes; });
+if (!$made['ok']) {
     try { dbb_log($pdo, $me, DBB_LOG_PREFIX . " FAILED: $file"); } catch (Throwable $ignored) {}
 }
-$out(deflate_add($gz, $buf, ZLIB_FINISH));
-flush();
 
-if ($keep) {
-    fclose($keep);
-    if ($ok) {
-        @rename($part, "$dir/$file");   // a complete backup, now re-downloadable from the page
-        dbb_prune($dir);
-    } else {
-        @unlink($part);                 // an incomplete one is never offered again
+// a copy to Google Drive too, when one is connected: only once the browser has the
+// whole file (finish_request), so the download never waits for the upload. Where
+// the server can't do that, the page uploads it on its next load instead.
+if ($made['kept'] && (function_exists('fastcgi_finish_request') || function_exists('litespeed_finish_request'))) {
+    require_once __DIR__ . '/../includes/gdrive-lib.php';
+    if (gdr_config() && gdr_connection(dbb_settings($dir))) {
+        if (function_exists('fastcgi_finish_request')) { @fastcgi_finish_request(); } else { @litespeed_finish_request(); }
+        try { gdr_sync($pdo, $dir); } catch (Throwable $e) { error_log('[wedo gdrive] ' . $e->getMessage()); }
     }
 }

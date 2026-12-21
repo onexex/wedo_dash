@@ -39,6 +39,12 @@
  * Database Backup (Maintenance, see includes/db-backup-lib.php): the last
  * 'backup_keep' backups (default 10) stay in uploads/backups/ so they can be
  * downloaded again from the page. Env var WEDO_BACKUP_KEEP wins over this.
+ * 'backup_auto_hour' (default 1): the daily automatic backup, when switched on
+ * from the page, is due from this hour (Manila). 'gdrive' saves a copy of every
+ * backup to Google Drive: the Google Cloud OAuth client (Web application) made
+ * as in tools/dbbackup-gdrive.md, then "Connect Google Drive" on the page.
+ * 'keep' = copies kept on Drive (default 30). Env vars GDRIVE_CLIENT_ID /
+ * GDRIVE_CLIENT_SECRET / WEDO_GDRIVE_KEEP win over these. No client = no Drive.
  *
  * Sign-in API for other apps (optional, see api/auth-login.php and the guide
  * tools/api-auth-login.md): one entry per app that may sign people in with their
@@ -79,6 +85,8 @@ return [
     // 'mail_from_name' => 'WeDo BPO Inc.',
     // 'mail_reply_to'  => 'hr@wedoinc.ph',
     // 'backup_keep' => 10,               // kept database backups (uploads/backups/)
+    // 'backup_auto_hour' => 1,           // daily automatic backup from 1:00 AM Manila
+    // 'gdrive' => ['client_id' => '….apps.googleusercontent.com', 'client_secret' => 'GOCSPX-…', 'keep' => 30],   // client_secret is secret
     // 'api_clients' => [
     //     'timekeeper' => ['key' => '<64 random hex characters>'],   // secret — never commit it
     //     // optional per app: 'per_minute' => 60, 'token_ttl' => 3600
