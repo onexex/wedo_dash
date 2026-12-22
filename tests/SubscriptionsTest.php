@@ -95,6 +95,17 @@ final class SubscriptionsTest extends AppTestCase
 
     // ------------------------------------------------------------------ register
 
+    public function testSoftwareKindRemindsAWeekAheadByDefault(): void
+    {
+        $this->assertSame('Software & tools', SUB_CATEGORIES['software']);
+        $id = $this->add(['category' => 'software', 'name' => 'Claude Team plan', 'provider' => 'Anthropic', 'cycle' => 1, 'expiresOn' => $this->days(20)]);
+        $row = self::db()->query("SELECT Category, NotifyDays, CycleMonths FROM sub_items WHERE id = $id")->fetch(\PDO::FETCH_ASSOC);
+        $this->assertSame(['software', 7, 1], [$row['Category'], (int) $row['NotifyDays'], (int) $row['CycleMonths']]);
+        $this->assertTrue($this->act('item_save', ['id' => $id, 'category' => 'software', 'name' => 'Claude Team plan', 'companyId' => 'TC',
+                                                     'expiresOn' => $this->days(20), 'cycle' => 1, 'notifyDays' => 14])['status'] === 200);
+        $this->assertSame(14, (int) self::db()->query("SELECT NotifyDays FROM sub_items WHERE id = $id")->fetchColumn(), 'a chosen lead wins');
+    }
+
     public function testSaveValidatesAndNormalises(): void
     {
         $r = $this->act('item_save', ['category' => 'domain', 'name' => '', 'companyId' => 'TC']);

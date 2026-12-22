@@ -19,7 +19,7 @@
 require_once __DIR__ . '/lifecycle-lib.php';
 
 const SUB_CATEGORIES = ['domain' => 'Domain', 'hosting' => 'Hosting', 'security' => 'Security service', 'philgeps' => 'PhilGEPS',
-                        'infra' => 'Infrastructure'];
+                        'software' => 'Software & tools', 'infra' => 'Infrastructure'];
 /** Kinds that never expire or renew: servers, code hosting, API keys. They exist to hold logins; no reminders, no cost. */
 const SUB_NO_EXPIRY  = ['infra'];
 const SUB_CYCLES     = [1 => 'Monthly', 3 => 'Every 3 months', 6 => 'Every 6 months', 12 => 'Yearly', 24 => 'Every 2 years',
@@ -28,6 +28,7 @@ const SUB_FILE_KINDS = ['receipt' => 'Receipt / invoice', 'document' => 'Documen
 const SUB_DOC_TYPES  = ['pdf', 'jpg', 'jpeg', 'png'];
 const SUB_NOTIFY_DEFAULT  = 30;
 const SUB_NOTIFY_PHILGEPS = 45;
+const SUB_NOTIFY_SOFTWARE = 7;     // mostly monthly plans: a 30-day lead would never stop reminding
 const SUB_RUN_HOUR   = 8;     // reminders go out from 8:00 AM Manila
 const SUB_URGENT_DAYS = 7;
 /** Eligibility documents a new PhilGEPS registration starts with (editable). */
@@ -106,6 +107,11 @@ function sub_days_left($date, $today = null) {
 }
 
 /** expired | urgent (0-7 days) | soon (inside the reminder window) | ok | none (no date) | cancelled */
+/** How many days before expiry reminders start when the form leaves it blank. */
+function sub_default_notify($cat) {
+    return $cat === 'philgeps' ? SUB_NOTIFY_PHILGEPS : ($cat === 'software' ? SUB_NOTIFY_SOFTWARE : SUB_NOTIFY_DEFAULT);
+}
+
 function sub_tone($days, $notifyDays, $status = 'active') {
     if ($status === 'cancelled') { return 'cancelled'; }
     if ($days === null) { return 'none'; }
@@ -198,6 +204,7 @@ function sub_lookups(PDO $pdo, array $scope) {
     return ['categories' => SUB_CATEGORIES, 'cycles' => SUB_CYCLES, 'fileKinds' => SUB_FILE_KINDS, 'people' => $people,
             'companies' => $companies, 'allCompanies' => $scope['all'], 'myCompany' => $scope['company'],
             'philgepsDocs' => SUB_PHILGEPS_DOCS, 'notifyDefault' => SUB_NOTIFY_DEFAULT, 'notifyPhilgeps' => SUB_NOTIFY_PHILGEPS,
+            'notifySoftware' => SUB_NOTIFY_SOFTWARE,
             'noExpiry' => SUB_NO_EXPIRY, 'ipStates' => SUB_IP_STATES, 'netReady' => sub_net_ready($pdo), 'netSql' => SUB_NET_SQL];
 }
 
@@ -533,7 +540,7 @@ function sub_item_save(PDO $pdo, array $d, array $scope, $actor) {
     $cost = $rawCost === '' ? null : sub_money($rawCost);
     if ($rawCost !== '' && $cost === null) { return sub_fail('Enter the cost as a number, e.g. 1250.00.'); }
 
-    $notify = trim((string) ($d['notifyDays'] ?? '')) === '' ? ($cat === 'philgeps' ? SUB_NOTIFY_PHILGEPS : SUB_NOTIFY_DEFAULT) : (int) $d['notifyDays'];
+    $notify = trim((string) ($d['notifyDays'] ?? '')) === '' ? sub_default_notify($cat) : (int) $d['notifyDays'];
     if ($notify < 1 || $notify > 365) { return sub_fail('Reminders can start 1 to 365 days before expiry.'); }
 
     if (in_array($cat, SUB_NO_EXPIRY, true)) {     // nothing to renew: drop whatever the form still carried
@@ -1136,7 +1143,7 @@ function sub_cred_import(PDO $pdo, array $groups, $companyId, array $scope, $act
         $item = null; $cat = null;
         if ($target === 'new') {
             $cat = (string) ($g['category'] ?? 'infra');
-            if (!isset(SUB_CATEGORIES[$cat]) || $cat === 'philgeps') { return sub_fail("$where: choose Infrastructure, Hosting, Domain or Security service."); }
+            if (!isset(SUB_CATEGORIES[$cat]) || $cat === 'philgeps') { return sub_fail("$where: choose Infrastructure, Hosting, Domain, Security service or Software & tools."); }
             if ($name === '') { return sub_fail('Give every new item a name.'); }
             $needCompany = true;
         } else {
@@ -1177,7 +1184,7 @@ function sub_cred_import(PDO $pdo, array $groups, $companyId, array $scope, $act
                 $itemId = (int) $g['item']['id'];
             } else {
                 $newItem->execute([$company, $g['cat'], $g['name'], in_array($g['cat'], SUB_NO_EXPIRY, true) ? 0 : 12, (string) $actor,
-                                   SUB_NOTIFY_DEFAULT, sub_now(), (string) $actor]);
+                                   sub_default_notify($g['cat']), sub_now(), (string) $actor]);
                 $itemId = (int) $pdo->lastInsertId();
                 $made++;
             }
