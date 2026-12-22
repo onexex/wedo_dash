@@ -16,7 +16,7 @@
   var pickedMonth = null;   // timeline month shown under the bars
   var openId = 0;           // item open in the panel
 
-  var ICON = { domain: 'fa-globe', hosting: 'fa-server', security: 'fa-shield-halved', philgeps: 'fa-landmark', infra: 'fa-network-wired' };
+  var ICON = { domain: 'fa-globe', hosting: 'fa-server', security: 'fa-shield-halved', philgeps: 'fa-landmark', software: 'fa-laptop-code', infra: 'fa-network-wired' };
   /** Kinds that never expire (Infrastructure): they hold logins; no dates, cost or reminders. */
   function noExp(c) { return !!look && (look.noExpiry || []).indexOf(c) >= 0; }
 
@@ -1120,7 +1120,8 @@
     var same = items.filter(function (x) { return x.name.toLowerCase() === n; })[0]
       || (/philgeps/.test(n) ? items.filter(function (x) { return x.category === 'philgeps'; })[0] : null);
     if (same) { return { target: String(same.id), cat: 'infra' }; }
-    return { target: 'new', cat: /cpanel|godaddy|hosting|ipower|hostinger/.test(n) ? 'hosting' : /sophos|firewall|ssl|sitelock|security/.test(n) ? 'security' : 'infra' };
+    return { target: 'new', cat: /cpanel|godaddy|hosting|ipower|hostinger/.test(n) ? 'hosting' : /sophos|firewall|ssl|sitelock|security/.test(n) ? 'security'
+      : /claude|anthropic|chatgpt|openai|microsoft 365|office 365|canva|zoom|adobe/.test(n) ? 'software' : 'infra' };
   }
 
   function importForm(pasted) {
@@ -1144,7 +1145,7 @@
   function importPreview(groups, pasted) {
     var items = data.items.filter(function (x) { return x.status === 'active'; });
     var into = [['new', 'A new item']].concat(items.map(function (x) { return [String(x.id), x.name + ' (' + x.categoryLabel + ')']; }));
-    var kinds = ['infra', 'hosting', 'domain', 'security'].map(function (k) { return [k, look.categories[k]]; });
+    var kinds = ['infra', 'hosting', 'domain', 'security', 'software'].map(function (k) { return [k, look.categories[k]]; });
     var total = 0, skipped = 0;
     groups.forEach(function (g) { g.rows.forEach(function (r) { if (r.skip) { skipped++; } else { total++; } }); });
 
@@ -1212,11 +1213,13 @@
                 impacts: ['Browsers show "Not secure"', 'Site loses malware scanning and firewall'] },
     philgeps: { tip: 'Certificate + eligibility documents', name: 'PhilGEPS Platinum registration', providers: ['PhilGEPS'],
                 impacts: ['Cannot join government biddings'] },
+    software: { tip: 'Paid apps and AI tools, e.g. Claude, Microsoft 365', name: 'Claude Team plan', providers: ['Anthropic', 'OpenAI', 'Microsoft', 'Google', 'Canva', 'Zoom', 'Adobe'],
+                impacts: ['Team loses access to the tool', 'Saved work and chats may be locked'] },
     infra:    { tip: 'Servers, code, API keys — logins only, never expires', name: 'Production server', providers: ['GoDaddy', 'GitHub', 'Brevo', 'Cloudflare'],
                 impacts: ['WeDo site and app go down', 'E-mails stop sending'] }
   };
   var CYCLE_PICKS = [[1, 'Monthly'], [12, 'Yearly'], [24, '2 years'], [36, '3 years']];
-  var LEAD_PICKS = [14, 30, 45, 60, 90];
+  var LEAD_PICKS = [7, 14, 30, 45, 60, 90];
 
   function isoAddMonths(iso, n) {
     var d = new Date(iso + 'T00:00:00'), day = d.getDate();
@@ -1243,7 +1246,7 @@
     var editing = !!i;
     i = i || { category: presetCat || (look.categories[tab] ? tab : 'domain'), cycle: 12, notifyDays: '', autoRenew: false, watchers: [],
                companyId: company !== 'all' ? company : look.myCompany, ownerId: BOOT.me };
-    var defLead = function (c) { return c === 'philgeps' ? look.notifyPhilgeps : look.notifyDefault; };
+    var defLead = function (c) { return c === 'philgeps' ? look.notifyPhilgeps : c === 'software' ? look.notifySoftware : look.notifyDefault; };
     var lead = +i.notifyDays || defLead(i.category);
     var leads = LEAD_PICKS.indexOf(lead) < 0 ? LEAD_PICKS.concat([lead]).sort(function (a, b) { return a - b; }) : LEAD_PICKS;
     var cyclePicked = CYCLE_PICKS.some(function (c) { return c[0] === +i.cycle; });
