@@ -5,8 +5,10 @@
    the biometric device behind it is online (and can restart it), and lists
    who is enrolled on it (add a person, correct a name). Gated by the
    `doorctl` access right; the Settings tab (address, Comm Key, open time)
-   also needs `doorset`.
-   Rules and the device conversation: includes/door-lib.php.
+   and the Alerts tab (who gets a phone notification when the device stops
+   working) also need `doorset`.
+   Rules and the device conversation: includes/door-lib.php; the alerts:
+   includes/door-alert-lib.php.
    Reads and writes: query/door-action.php.
    ========================================================================== */
 if (session_status() === PHP_SESSION_NONE) { session_start(); }
@@ -14,7 +16,7 @@ date_default_timezone_set("Asia/Manila");
 if (!isset($_SESSION['id']) || $_SESSION['id'] == "0") { header('location: login.php'); exit(); }
 
 include 'w_conn.php';
-require_once __DIR__ . '/includes/door-lib.php';
+require_once __DIR__ . '/includes/door-alert-lib.php';   // and door-lib.php
 
 /* access gate BEFORE any output so the redirect can fire (least privilege) */
 try {
@@ -28,10 +30,12 @@ $canRestart = door_can_restart($doorpdo);   // its own right (doorrst): not ever
 $canSet = door_can_settings($doorpdo);      // so is changing the device's address and Comm Key (doorset)
 $cfg   = door_config();
 $set   = $canSet ? door_settings_form() : null;
+$canAlert = $canSet && $ready && door_alert_ready($doorpdo);   // the Alerts tab, once its migration has run
 $log   = $ready ? door_log_rows($doorpdo) : [];
 $boot  = ['endpoint' => 'query/door-action.php', 'token' => door_csrf_token(), 'log' => $log,
           'seconds' => $cfg ? $cfg['seconds'] : DOOR_SECONDS, 'nameMax' => door_name_max(),
           'employees' => $ready ? door_employee_names($doorpdo) : []];
+if ($canAlert) { $boot['alerts'] = door_alert_form($doorpdo); }
 
 $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); };
 ?>
@@ -121,6 +125,13 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
       .door-msg{margin:0 20px 16px}
       .door-set{margin:16px 20px 20px;max-width:760px}
       .door-set .door-add__row{margin-bottom:14px}
+      .door-al{border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);max-height:300px;overflow-y:auto;margin-top:10px}
+      .door-add .door-al__row{display:flex;align-items:center;gap:10px;margin:0;padding:10px 12px;font-size:13.5px;font-weight:500;color:var(--text);cursor:pointer;border-bottom:1px solid var(--border)}
+      .door-al__row:last-child{border-bottom:0}
+      .door-al__row:hover{background:var(--surface-2)}
+      .door-al__row input{margin:0;flex:0 0 auto;width:16px;height:16px;accent-color:var(--brand)}
+      .door-al__row .wd-pill{margin-left:auto;flex:0 0 auto;white-space:nowrap}
+      #doorAl .wd-btn[disabled]{opacity:.5;cursor:not-allowed;box-shadow:none}
       .door-empty{text-align:center;color:var(--text-3);padding:26px 16px;font-size:13px}
       .door-why{display:block;font-size:12px;color:var(--text-3);margin-top:3px}
       .door-id{font-variant-numeric:tabular-nums;color:var(--text-2)}
@@ -203,6 +214,9 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
           <button type="button" class="door-tab" role="tab" id="doorTabLog" aria-controls="doorPanelLog" aria-selected="false" tabindex="-1"><i class="fa-solid fa-clock-rotate-left"></i> Activity</button>
           <?php if ($canSet): ?>
           <button type="button" class="door-tab" role="tab" id="doorTabSet" aria-controls="doorPanelSet" aria-selected="false" tabindex="-1"><i class="fa-solid fa-gear"></i> Settings</button>
+          <?php endif; ?>
+          <?php if ($canAlert): ?>
+          <button type="button" class="door-tab" role="tab" id="doorTabAlert" aria-controls="doorPanelAlert" aria-selected="false" tabindex="-1"><i class="fa-solid fa-bell"></i> Alerts <span class="door-tab__n" id="doorAlN"></span></button>
           <?php endif; ?>
         </div>
 
@@ -296,6 +310,27 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
             </div>
           </form>
           <p class="door-result door-msg" id="doorSetMsg" hidden role="status" aria-live="polite"></p>
+        </div>
+        <?php endif; ?>
+
+        <?php if ($canAlert): ?>
+        <div class="door-panel" id="doorPanelAlert" role="tabpanel" aria-labelledby="doorTabAlert" hidden>
+          <form class="door-add door-set" id="doorAl" autocomplete="off">
+            <h3>Who to notify when the device stops working</h3>
+            <p>They get a notification on their phone when WeDo can&rsquo;t reach the biometric or its Comm Key is rejected for more than a few minutes, a reminder once a day while it lasts, and another when it works again. They need the WeDo app, but no access to Door Control.</p>
+            <?php if (!$boot['alerts']['push']): ?>
+            <p class="door-result door-result--bad"><i class="fa-solid fa-circle-exclamation"></i><span>Phone notifications are not set up on this server (no Firebase key), so no alert can be sent yet.</span></p>
+            <?php endif; ?>
+            <label for="doorAlQ">People</label>
+            <input type="search" class="wd-input" id="doorAlQ" placeholder="Search name&hellip;">
+            <div class="door-al" id="doorAlList" role="group" aria-label="People to notify"></div>
+            <small id="doorAlSum" role="status"></small>
+            <div class="door-add__act">
+              <button type="submit" class="wd-btn wd-btn--primary wd-btn--sm" id="doorAlSave"><i class="fa-solid fa-check"></i> <span>Save list</span></button>
+              <button type="button" class="wd-btn wd-btn--ghost wd-btn--sm" id="doorAlTest"><i class="fa-solid fa-paper-plane"></i> <span>Send a test</span></button>
+            </div>
+          </form>
+          <p class="door-result door-msg" id="doorAlMsg" hidden role="status" aria-live="polite"></p>
         </div>
         <?php endif; ?>
       </section>
@@ -456,6 +491,7 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
       /* ---------------------------------------------------------- tabs */
       var tabs = [['doorTabPeople', 'doorPanelPeople'], ['doorTabLog', 'doorPanelLog']];
       if ($('doorTabSet')) { tabs.push(['doorTabSet', 'doorPanelSet']); }
+      if ($('doorTabAlert')) { tabs.push(['doorTabAlert', 'doorPanelAlert']); }
       function pick(i, focus) {
         tabs.forEach(function (t, n) {
           var on = n === i, b = $(t[0]);
@@ -472,7 +508,8 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
       });
 
       /* ---------------------------------------------------------- activity */
-      var WHAT = { add: ['Person added', 'Person not added'], rename: ['Name changed', 'Name not changed'], restart: ['Device restarted', 'Restart failed'], settings: ['Settings changed', 'Settings not changed'] };
+      var WHAT = { add: ['Person added', 'Person not added'], rename: ['Name changed', 'Name not changed'], restart: ['Device restarted', 'Restart failed'], settings: ['Settings changed', 'Settings not changed'],
+                   alert: ['Alert sent', 'Alert not sent'] };
       function showLog(rows) {
         $('doorLog').innerHTML = rows.length ? rows.map(function (r) {
           var what;
@@ -633,6 +670,64 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
           check();
         });
       });
+      }
+
+      /* ---------------------------------------------------------- alerts (same people as the settings) */
+      var alForm = $('doorAl');
+      if (alForm) {
+      var staff = boot.alerts.staff, picked = {}, savedKey = '', alBusy = false;
+      var pickedIds = function () { return staff.filter(function (p) { return picked[p.id]; }).map(function (p) { return p.id; }); };
+      var setPicked = function (ids) {
+        picked = {}; ids.forEach(function (id) { picked[id] = true; });
+        savedKey = JSON.stringify(pickedIds()); $('doorAlN').textContent = ids.length || '';
+      };
+      var alSum = function () {
+        var on = staff.filter(function (p) { return picked[p.id]; }), dirty = JSON.stringify(pickedIds()) !== savedKey;
+        var none = on.filter(function (p) { return !p.phone; }).length;
+        $('doorAlSum').textContent = (on.length ? on.length + (on.length === 1 ? ' person' : ' people') + ' chosen' : 'Nobody chosen: no alert will be sent')
+          + (none ? '. ' + none + ' without the WeDo app will not get anything until they sign in to it' : '') + (dirty ? '. Not saved yet.' : '.');
+        $('doorAlSave').disabled = alBusy || !dirty;
+        $('doorAlTest').disabled = alBusy || dirty || !on.length;
+      };
+      var alShow = function () {
+        var q = $('doorAlQ').value.trim().toLowerCase();
+        var hits = staff.filter(function (p) { return !q || p.name.toLowerCase().indexOf(q) !== -1; });
+        // chosen people first, so the list always opens on who is notified now
+        hits = hits.filter(function (p) { return picked[p.id]; }).concat(hits.filter(function (p) { return !picked[p.id]; }));
+        $('doorAlList').innerHTML = hits.length ? hits.slice(0, 100).map(function (p) {
+          return '<label class="door-al__row"><input type="checkbox" value="' + esc(p.id) + '"' + (picked[p.id] ? ' checked' : '') + '><span>' + esc(p.name) + '</span>'
+            + (p.phone ? '' : '<span class="wd-pill wd-pill--warn">No WeDo app</span>') + '</label>';
+        }).join('') + (hits.length > 100 ? '<div class="door-empty">' + (hits.length - 100) + ' more. Search to find them.</div>' : '')
+          : '<div class="door-empty">Nobody matches that search.</div>';
+        alSum();
+      };
+      $('doorAlQ').addEventListener('input', alShow);
+      $('doorAlQ').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); } });
+      $('doorAlList').addEventListener('change', function (ev) {
+        if (ev.target.checked && pickedIds().length >= boot.alerts.max) {
+          ev.target.checked = false; say($('doorAlMsg'), false, 'Choose at most ' + boot.alerts.max + ' people.'); return;
+        }
+        $('doorAlMsg').hidden = true;
+        picked[ev.target.value] = ev.target.checked; alSum();
+      });
+      var alPost = function (data, btn, wait, done) {
+        if (alBusy) { return; }
+        var label = btn.querySelector('span'), was = label.textContent;
+        alBusy = true; label.textContent = wait; alSum();
+        post(data, function (j) {
+          alBusy = false; label.textContent = was;
+          if (j.log) { showLog(j.log); }
+          say($('doorAlMsg'), j.status === 'ok', j.msg || 'Something went wrong. Try again.');
+          if (done && j.status === 'ok') { done(j); }
+          alSum();
+        });
+      };
+      alForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        alPost({ action: 'alerts', people: JSON.stringify(pickedIds()) }, $('doorAlSave'), 'Saving…', function (j) { setPicked(j.chosen); alShow(); });
+      });
+      $('doorAlTest').addEventListener('click', function () { alPost({ action: 'alerttest' }, $('doorAlTest'), 'Sending…'); });
+      setPicked(boot.alerts.chosen); alShow();
       }
 
       showLog(boot.log);

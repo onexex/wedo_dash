@@ -28,7 +28,8 @@
  * Nothing else is written to the device, nobody is removed from it, and its
  * attendance logs are not read.
  *
- * Used by: door.php (the page), query/door-action.php (status + unlock + restart + settings)
+ * Used by: door.php (the page), query/door-action.php (status + unlock + restart + settings),
+ *          includes/door-alert-lib.php (phone alerts when the device stops working)
  * ========================================================================== */
 
 require_once __DIR__ . '/bot-guard.php';   // wd_local_config(), wd_client_ip()
@@ -722,7 +723,7 @@ function door_rename(PDO $pdo, string $actor, int $uid, string $userId, string $
     return ['ok' => true, 'msg' => 'Name changed on the device.', 'name' => $name];
 }
 
-/** Write one try to door_log ($action: unlock | rename | add | restart | settings). */
+/** Write one try to door_log ($action: unlock | rename | add | restart | settings | alert). */
 function door_log_add(PDO $pdo, string $actor, string $result, string $detail, string $note, int $seconds, string $action = 'unlock'): void
 {
     $now = (new DateTimeImmutable('now', new DateTimeZone('Asia/Manila')))->format('Y-m-d H:i:s');
@@ -807,7 +808,7 @@ function door_log_rows(PDO $pdo, int $limit = 30): array
     $out = [];
     foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) {
         $out[] = ['id' => (int) $r['id'], 'who' => $r['name'] !== '' ? $r['name'] : $r['EmpID'], 'ok' => $r['Result'] === 'ok',
-                  'action' => in_array($r['Action'], ['rename', 'add', 'restart', 'settings'], true) ? $r['Action'] : 'unlock', 'detail' => (string) $r['Detail'], 'note' => (string) $r['Note'], 'seconds' => (int) $r['Seconds'],
+                  'action' => in_array($r['Action'], ['rename', 'add', 'restart', 'settings', 'alert'], true) ? $r['Action'] : 'unlock', 'detail' => (string) $r['Detail'], 'note' => (string) $r['Note'], 'seconds' => (int) $r['Seconds'],
                   'at' => date('M j, Y g:i:s A', strtotime($r['CreatedAt']))];
     }
     return $out;
