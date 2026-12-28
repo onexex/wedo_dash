@@ -50,7 +50,10 @@ function push_credentials(): ?array
     return $cred;
 }
 
-function push_enabled(): bool { return push_credentials() !== null; }
+/** Tests only (env WEDO_PUSH_LOG): notifications are written to this file, one JSON line each, instead of sent. */
+function push_log_file(): string { return (string) (getenv('WEDO_PUSH_LOG') ?: ''); }
+
+function push_enabled(): bool { return push_log_file() !== '' || push_credentials() !== null; }
 
 /** OAuth access token for FCM, cached on disk for ~55 minutes. */
 function push_access_token(array $cred): ?string
@@ -116,25 +119,33 @@ function push_unregister(PDO $pdo, string $empId, string $token): void
  * $data keys (all optional): url   page to open when tapped, relative to the site root
  *                            kind  'call' uses the high-priority calls channel
  *                            tag   replaces an earlier notification with the same tag
+ *
+ * Returns how many phones Firebase accepted it for (0 = nobody got it).
  */
-function push_send(PDO $pdo, $empIds, string $title, string $body, array $data = []): void
+function push_send(PDO $pdo, $empIds, string $title, string $body, array $data = []): int
 {
+    $sent = 0;
     try {
-        $cred = push_credentials();
+        $log  = push_log_file();
+        $cred = $log === '' ? push_credentials() : null;
         $ids  = array_values(array_unique(array_filter(array_map('strval', (array) $empIds), 'strlen')));
-        if (!$cred || !$ids) { return; }
+        if ((!$cred && $log === '') || !$ids) { return 0; }
 
         require_once __DIR__ . '/account-gate.php';
         $ids = array_values(array_diff($ids, wd_blocked_among($pdo, $ids)));   // resigned / terminated: nothing
-        if (!$ids) { return; }
+        if (!$ids) { return 0; }
         $in = implode(',', array_fill(0, count($ids), '?'));
         $st = $pdo->prepare("SELECT token FROM push_devices WHERE EmpID IN ($in)");
         $st->execute($ids);
         $tokens = $st->fetchAll(PDO::FETCH_COLUMN);
-        if (!$tokens) { return; }
+        if (!$tokens) { return 0; }
+        if ($log !== '') {
+            file_put_contents($log, json_encode(['to' => $ids, 'title' => $title, 'body' => $body, 'data' => $data], JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND | LOCK_EX);
+            return count($tokens);
+        }
 
         $access = push_access_token($cred);
-        if (!$access) { return; }
+        if (!$access) { return 0; }
 
         $isCall  = ($data['kind'] ?? '') === 'call';
         $channel = $isCall ? 'wedo_calls' : 'wedo';
@@ -176,7 +187,9 @@ function push_send(PDO $pdo, $empIds, string $title, string $body, array $data =
         $dead = [];
         foreach ($handles as [$ch, $token]) {
             $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-            if ($code !== 200) {
+            if ($code === 200) {
+                $sent++;
+            } else {
                 $res = (string) curl_multi_getcontent($ch);
                 // uninstalled app / token rotated: forget it so we stop trying
                 if ($code === 404 || strpos($res, 'UNREGISTERED') !== false
@@ -198,6 +211,7 @@ function push_send(PDO $pdo, $empIds, string $title, string $body, array $data =
     } catch (Throwable $e) {
         error_log('[wedo push] ' . $e->getMessage() . ' @ ' . $e->getFile() . ':' . $e->getLine());
     }
+    return $sent;
 }
 
 /* ---------- helpers for the event functions ---------- */

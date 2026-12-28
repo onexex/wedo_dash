@@ -202,6 +202,20 @@ if ($wdDbbKick) {
     echo '<script>try{navigator.sendBeacon?navigator.sendBeacon("query/dbbackup-auto.php"):fetch("query/dbbackup-auto.php",{method:"POST",keepalive:true});}catch(e){}</script>';
 }
 
+/* Is the door device still working? Normally a cron job looks every 5 minutes
+   (tools/door-check.php). When it has not for a while, an open page asks for the
+   check in the background (query/door-watch.php). Looked at once per session
+   every 5 minutes; nothing happens unless someone is chosen in Door Control > Alerts. */
+if (time() - (int) ($_SESSION['wd_door_at'] ?? 0) >= 300) {
+    $_SESSION['wd_door_at'] = time();
+    require_once __DIR__ . '/door-alert-lib.php';
+    try {
+        if (door_alert_due($wdpdo)) {
+            echo '<script>try{navigator.sendBeacon?navigator.sendBeacon("query/door-watch.php"):fetch("query/door-watch.php",{method:"POST",keepalive:true});}catch(e){}</script>';
+        }
+    } catch (Throwable $wdErr) { error_log('[wedo door alert] ' . $wdErr->getMessage()); }
+}
+
 $wd_active = $wd_active ?? '';
 function wd_on($k, $a) { return $k === $a ? ' is-active' : ''; }
 function wd_can($ar, $k) { return isset($ar[$k]) && $ar[$k] == 2; }

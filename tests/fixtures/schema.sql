@@ -2145,3 +2145,19 @@ CREATE TABLE IF NOT EXISTS `door_log` (
   PRIMARY KEY (`id`),
   KEY `ix_door_log_emp` (`EmpID`, `id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- door alerts (sql/2026-12-28-add-door-alerts.sql)
+CREATE TABLE IF NOT EXISTS `door_alert_people` (
+  `EmpID`   VARCHAR(50) NOT NULL,
+  `AddedBy` VARCHAR(50) NOT NULL,
+  `AddedAt` DATETIME    NOT NULL,
+  PRIMARY KEY (`EmpID`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS `door_alert_state` (
+  `id`        TINYINT(4)  NOT NULL,
+  `State`     VARCHAR(10) NOT NULL,
+  `Since`     DATETIME    NOT NULL,
+  `CheckedAt` DATETIME    NOT NULL,
+  `AlertedAt` DATETIME    NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
