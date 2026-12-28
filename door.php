@@ -4,7 +4,8 @@
    Releases the office door's magnetic lock for a few seconds, shows whether
    the biometric device behind it is online (and can restart it), and lists
    who is enrolled on it (add a person, correct a name). Gated by the
-   `doorctl` access right.
+   `doorctl` access right; the Settings tab (address, Comm Key, open time)
+   also needs `doorset`.
    Rules and the device conversation: includes/door-lib.php.
    Reads and writes: query/door-action.php.
    ========================================================================== */
@@ -24,7 +25,9 @@ if (!door_can($doorpdo)) { header('location: 404?'); exit(); }
 
 $ready = door_ready($doorpdo);
 $canRestart = door_can_restart($doorpdo);   // its own right (doorrst): not everyone who may unlock may restart
+$canSet = door_can_settings($doorpdo);      // so is changing the device's address and Comm Key (doorset)
 $cfg   = door_config();
+$set   = $canSet ? door_settings_form() : null;
 $log   = $ready ? door_log_rows($doorpdo) : [];
 $boot  = ['endpoint' => 'query/door-action.php', 'token' => door_csrf_token(), 'log' => $log,
           'seconds' => $cfg ? $cfg['seconds'] : DOOR_SECONDS, 'nameMax' => door_name_max(),
@@ -116,6 +119,8 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
       .door-add small{display:block;font-size:11.5px;color:var(--text-3);margin-top:5px;font-weight:400}
       .door-add__act{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
       .door-msg{margin:0 20px 16px}
+      .door-set{margin:16px 20px 20px;max-width:760px}
+      .door-set .door-add__row{margin-bottom:14px}
       .door-empty{text-align:center;color:var(--text-3);padding:26px 16px;font-size:13px}
       .door-why{display:block;font-size:12px;color:var(--text-3);margin-top:3px}
       .door-id{font-variant-numeric:tabular-nums;color:var(--text-2)}
@@ -163,7 +168,7 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
 
         <section class="wd-card door-card" aria-labelledby="doorDeviceH">
           <h2 id="doorDeviceH">Device</h2>
-          <p class="door-sub"><?php echo $e($cfg ? $cfg['name'] : 'No device set up'); ?></p>
+          <p class="door-sub" id="doorName"><?php echo $e($cfg ? $cfg['name'] : 'No device set up'); ?></p>
           <div class="door-state" id="doorState" data-state="checking">
             <div class="door-state__icon"><i class="fa-solid fa-spinner fa-spin" id="doorIcon"></i></div>
             <div>
@@ -196,6 +201,9 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
         <div class="door-tabs" role="tablist" aria-label="Door Control sections">
           <button type="button" class="door-tab" role="tab" id="doorTabPeople" aria-controls="doorPanelPeople" aria-selected="true"><i class="fa-solid fa-users"></i> Enrolled people <span class="door-tab__n" id="doorPeopleN"></span></button>
           <button type="button" class="door-tab" role="tab" id="doorTabLog" aria-controls="doorPanelLog" aria-selected="false" tabindex="-1"><i class="fa-solid fa-clock-rotate-left"></i> Activity</button>
+          <?php if ($canSet): ?>
+          <button type="button" class="door-tab" role="tab" id="doorTabSet" aria-controls="doorPanelSet" aria-selected="false" tabindex="-1"><i class="fa-solid fa-gear"></i> Settings</button>
+          <?php endif; ?>
         </div>
 
         <div class="door-panel" id="doorPanelPeople" role="tabpanel" aria-labelledby="doorTabPeople">
@@ -246,6 +254,50 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
             </table>
           </div>
         </div>
+
+        <?php if ($canSet): ?>
+        <div class="door-panel" id="doorPanelSet" role="tabpanel" aria-labelledby="doorTabSet" hidden>
+          <form class="door-add door-set" id="doorSet" autocomplete="off" novalidate>
+            <h3>Device settings</h3>
+            <p>How WeDo reaches the biometric. Changes apply as soon as you save, and the device is checked right after.</p>
+            <div class="door-add__row">
+              <div>
+                <label for="doorSetHost">Address</label>
+                <input type="text" class="wd-input" id="doorSetHost" maxlength="253" placeholder="203.0.113.10" spellcheck="false" autocapitalize="off" value="<?php echo $e($set['host']); ?>">
+                <small>IP address or host name that this server can reach.</small>
+              </div>
+              <div>
+                <label for="doorSetPort">Port</label>
+                <input type="text" class="wd-input" id="doorSetPort" inputmode="numeric" maxlength="5" value="<?php echo (int) $set['port']; ?>">
+                <small>Usually <?php echo DOOR_PORT; ?>.</small>
+              </div>
+            </div>
+            <div class="door-add__row">
+              <div>
+                <label for="doorSetName">Door name</label>
+                <input type="text" class="wd-input" id="doorSetName" maxlength="60" value="<?php echo $e($set['name']); ?>">
+                <small>Shown in the Device card.</small>
+              </div>
+              <div>
+                <label for="doorSetSecs">Unlock time (seconds)</label>
+                <input type="text" class="wd-input" id="doorSetSecs" inputmode="numeric" maxlength="2" value="<?php echo (int) $set['seconds']; ?>">
+                <small>1 to <?php echo DOOR_SECONDS_MAX; ?>.</small>
+              </div>
+            </div>
+            <div class="door-add__row">
+              <div>
+                <label for="doorSetKey">Comm Key</label>
+                <input type="password" class="wd-input" id="doorSetKey" inputmode="numeric" maxlength="9" autocomplete="new-password" aria-describedby="doorSetKeyHint">
+                <small id="doorSetKeyHint"></small>
+              </div>
+            </div>
+            <div class="door-add__act">
+              <button type="submit" class="wd-btn wd-btn--primary wd-btn--sm" id="doorSetSave"><i class="fa-solid fa-check"></i> <span>Save settings</span></button>
+            </div>
+          </form>
+          <p class="door-result door-msg" id="doorSetMsg" hidden role="status" aria-live="polite"></p>
+        </div>
+        <?php endif; ?>
       </section>
 
     <?php endif; ?>
@@ -261,6 +313,7 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
       var unlock = $('doorUnlock'), confirmBox = $('doorConfirm'), result = $('doorResult'), note = $('doorNote'), hint = $('doorHint');
       var online = false, busy = false, lastCheck = 0, countdown = null;
       var restartBtn = $('doorRestart'), restartAsk = $('doorRestartAsk'), restartMsg = $('doorRestartMsg');
+      var gen = 0;                         // goes up when the settings change: answers asked for before that are about the old device
       var waiting = 0, waitTimer = null;   // checks left while a restarted device starts up again
 
       function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML.replace(/"/g, '&quot;'); }
@@ -336,7 +389,9 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
         pill.className = 'wd-pill'; pill.textContent = 'Checking…';
         icon.className = 'fa-solid fa-spinner fa-spin'; msg.textContent = 'Asking the device.';
         unlock.disabled = true; if (restartBtn) { restartBtn.disabled = true; }
+        var asked = gen;
         post({ action: 'status' }, function (j) {
+          if (asked !== gen) { return; }
           if (j.status !== 'ok') { showDevice({ state: 'error', msg: j.msg }); return; }
           showDevice(j.device); showLog(j.log);
         });
@@ -400,6 +455,7 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
 
       /* ---------------------------------------------------------- tabs */
       var tabs = [['doorTabPeople', 'doorPanelPeople'], ['doorTabLog', 'doorPanelLog']];
+      if ($('doorTabSet')) { tabs.push(['doorTabSet', 'doorPanelSet']); }
       function pick(i, focus) {
         tabs.forEach(function (t, n) {
           var on = n === i, b = $(t[0]);
@@ -416,7 +472,7 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
       });
 
       /* ---------------------------------------------------------- activity */
-      var WHAT = { add: ['Person added', 'Person not added'], rename: ['Name changed', 'Name not changed'], restart: ['Device restarted', 'Restart failed'] };
+      var WHAT = { add: ['Person added', 'Person not added'], rename: ['Name changed', 'Name not changed'], restart: ['Device restarted', 'Restart failed'], settings: ['Settings changed', 'Settings not changed'] };
       function showLog(rows) {
         $('doorLog').innerHTML = rows.length ? rows.map(function (r) {
           var what;
@@ -427,7 +483,7 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
                         : '<span class="wd-pill wd-pill--danger">Unlock failed</span><span class="door-why">' + esc(r.detail) + '</span>';
           }
           return '<tr><td>' + esc(r.at) + '</td><td>' + esc(r.who) + '</td><td>' + what + '</td><td class="door-hide-sm">' + esc(r.note) + '</td></tr>';
-        }).join('') : '<tr><td colspan="4" class="door-empty">Nothing yet. Unlocks, restarts, added people and name changes will show here.</td></tr>';
+        }).join('') : '<tr><td colspan="4" class="door-empty">Nothing yet. Unlocks, restarts, added people, name changes and settings changes will show here.</td></tr>';
       }
 
       /* ---------------------------------------------------------- enrolled people */
@@ -458,9 +514,11 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
         loading = true; enrBtn.disabled = true;
         enrBtn.querySelector('span').textContent = 'Reading…';
         if (!loaded) { $('doorEnrEmpty').innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Reading the list from the device…'; }
+        var asked = gen;
         post({ action: 'enrolled' }, function (j) {
           loading = false; enrBtn.disabled = !online;
           enrBtn.querySelector('span').textContent = 'Refresh';
+          if (asked !== gen) { if (online) { loadEnrolled(); } return; }
           if (j.status !== 'ok') {
             say(enrMsg, false, j.msg || 'Could not read the list.');
             if (!loaded) { $('doorEnrEmpty').textContent = 'The list could not be read. Press Refresh to try again.'; }
@@ -542,6 +600,40 @@ $e = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); 
           loadEnrolled();
         });
       });
+
+      /* ---------------------------------------------------------- settings (only drawn for people with the doorset right) */
+      var setForm = $('doorSet'), setting = false;
+      if (setForm) {
+      var keyHint = function (has) {
+        $('doorSetKey').placeholder = has ? 'Saved (hidden)' : 'None';
+        $('doorSetKeyHint').textContent = (has ? 'Leave blank to keep the saved key. Type 0 to remove it.' : 'No key is saved. Leave blank if the device has none.')
+          + ' On the device: Comm. > PC Connection.';
+      };
+      keyHint(<?php echo $set && $set['hasKey'] ? 'true' : 'false'; ?>);
+      setForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        if (setting) { return; }
+        var save = $('doorSetSave');
+        setting = true; save.disabled = true; save.querySelector('span').textContent = 'Saving…';
+        post({ action: 'settings', host: $('doorSetHost').value, port: $('doorSetPort').value, comm_key: $('doorSetKey').value,
+               seconds: $('doorSetSecs').value, name: $('doorSetName').value }, function (j) {
+          setting = false; save.disabled = false; save.querySelector('span').textContent = 'Save settings';
+          if (j.log) { showLog(j.log); }
+          if (j.status !== 'ok') { say($('doorSetMsg'), false, j.msg || 'The settings were not saved.'); return; }
+          var s = j.settings;
+          $('doorSetHost').value = s.host; $('doorSetPort').value = s.port; $('doorSetSecs').value = s.seconds;
+          $('doorSetName').value = s.name; $('doorSetKey').value = ''; keyHint(s.hasKey);
+          $('doorName').textContent = s.name;
+          say($('doorSetMsg'), true, j.msg + ' The Device card above shows whether it answers.');
+          // it may be another device now: read its people again once it answers
+          gen++; loaded = false; online = false; editing = null; enrolled = [];
+          openAdd(false); enrMsg.hidden = true; enrQ.disabled = true;
+          $('doorEnrWrap').hidden = true; $('doorEnrEmpty').hidden = false; $('doorEnrCount').textContent = ''; $('doorPeopleN').textContent = '';
+          $('doorEnrEmpty').textContent = 'The list appears once the device is online.';
+          check();
+        });
+      });
+      }
 
       showLog(boot.log);
       check();

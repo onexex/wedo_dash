@@ -1,8 +1,8 @@
 <?php
 /* ==========================================================================
    door-action.php  —  reads + writes for door.php (Management > Door Control).
-   POST action=status|enrolled|add|rename|unlock|restart, returns JSON. Every action needs the `doorctl`
-   right and the per-session token from door_csrf_token(); restart also needs `doorrst`. Rules and the
+   POST action=status|enrolled|add|rename|unlock|restart|settings, returns JSON. Every action needs the `doorctl`
+   right and the per-session token from door_csrf_token(); restart also needs `doorrst`, settings also needs `doorset`. Rules and the
    device conversation: includes/door-lib.php.
    ========================================================================== */
 if (session_status() === PHP_SESSION_NONE) { session_start(); }
@@ -69,6 +69,13 @@ try {
             door_out(403, ['status' => 'error', 'msg' => 'You do not have access to restart the device.']);
         }
         $r = door_restart($pdo, $actor);
+        door_out($r['ok'] ? 200 : 422, ['status' => $r['ok'] ? 'ok' : 'error', 'log' => door_log_rows($pdo)] + $r);
+
+    case 'settings':
+        if (!door_can_settings($pdo, $actor)) {
+            door_out(403, ['status' => 'error', 'msg' => 'You do not have access to change the device settings.']);
+        }
+        $r = door_settings_save($pdo, $actor, $_POST);
         door_out($r['ok'] ? 200 : 422, ['status' => $r['ok'] ? 'ok' : 'error', 'log' => door_log_rows($pdo)] + $r);
     }
     door_out(400, ['status' => 'error', 'msg' => 'Unknown action.']);

@@ -10,10 +10,14 @@
  * written to door_log with who, when and from which address.
  *
  * WeDo talks to the device itself over the ZK protocol (TCP, port 4370): pure
- * PHP sockets, no vendor SDK. The device's address and Comm Key live in
- * config.local.php ('door' => [...], see config.local.example.php), never in
- * git or the database. Env WEDO_DOOR_HOST / WEDO_DOOR_PORT / WEDO_DOOR_KEY /
- * WEDO_DOOR_SECONDS win over the file (tests point them at a fake device).
+ * PHP sockets, no vendor SDK. The device's address, Comm Key, open time and
+ * name are set on the page's Settings tab, by people who also hold the
+ * `doorset` right (sql/2026-12-28-add-door-settings.sql), and saved on this
+ * server in uploads/door/settings.php: never in git or the database, so the
+ * Comm Key is not in the database backups either. Until something is saved
+ * there, the 'door' entry of config.local.php is used. Env WEDO_DOOR_HOST /
+ * WEDO_DOOR_PORT / WEDO_DOOR_KEY / WEDO_DOOR_SECONDS win over both (tests
+ * point them at a fake device); WEDO_DOOR_DIR moves the folder (tests).
  *
  * Six things are asked of the device: "who are you" (serial, name, clock),
  * "who is enrolled" (ID number, name, role — never their device passwords,
@@ -24,7 +28,7 @@
  * Nothing else is written to the device, nobody is removed from it, and its
  * attendance logs are not read.
  *
- * Used by: door.php (the page), query/door-action.php (status + unlock + restart)
+ * Used by: door.php (the page), query/door-action.php (status + unlock + restart + settings)
  * ========================================================================== */
 
 require_once __DIR__ . '/bot-guard.php';   // wd_local_config(), wd_client_ip()
@@ -96,6 +100,24 @@ function door_can_restart(PDO $pdo, ?string $me = null): bool
     }
 }
 
+/**
+ * Whether the signed-in user may also change the device's settings: its own
+ * right, `doorset` (sql/2026-12-28-add-door-settings.sql; nobody by default),
+ * on top of `doorctl`. False until that migration has run.
+ */
+function door_can_settings(PDO $pdo, ?string $me = null): bool
+{
+    $me = $me ?? (string) ($_SESSION['id'] ?? '');
+    if (!door_can($pdo, $me)) { return false; }
+    try {
+        $st = $pdo->prepare("SELECT doorset FROM accessrights WHERE EmpID = :id");
+        $st->execute([':id' => $me]);
+        return (int) $st->fetchColumn() === 2;
+    } catch (Throwable $e) {
+        return false;   // column not there yet
+    }
+}
+
 /** Whether the door_log table exists (the migration has run on this server). */
 function door_ready(PDO $pdo): bool
 {
@@ -111,21 +133,124 @@ function door_csrf_token(): string
 
 /* ------------------------------------------------------------------ config */
 
+const DOOR_SETTINGS_GUARD = "<?php http_response_code(404); exit; ?>\n";   // opened in a browser, the file shows nothing
+
+/** An address or a host name, nothing else (it goes into a socket address). */
+function door_valid_host(string $host): bool
+{
+    return (bool) preg_match('/^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/D', $host);
+}
+
+/** uploads/door/ (env WEDO_DOOR_DIR wins). */
+function door_settings_dir(): string
+{
+    $env = getenv('WEDO_DOOR_DIR');
+    return ($env !== false && $env !== '') ? $env : dirname(__DIR__) . '/uploads/door';
+}
+
+/** What was saved on the Settings tab (host, port, comm_key, open_seconds, name), or null when nothing was. */
+function door_saved(): ?array
+{
+    $raw = @file_get_contents(door_settings_dir() . '/settings.php');
+    if (!is_string($raw) || strncmp($raw, DOOR_SETTINGS_GUARD, strlen(DOOR_SETTINGS_GUARD)) !== 0) { return null; }
+    $v = json_decode(substr($raw, strlen(DOOR_SETTINGS_GUARD)), true);
+    return is_array($v) ? $v : null;
+}
+
+/** The device's settings as saved on the page, else config.local.php's 'door' entry, else []. */
+function door_raw_settings(): array
+{
+    $c = door_saved() ?? (wd_local_config()['door'] ?? []);
+    return is_array($c) ? $c : [];
+}
+
+/** Write the settings file whole or not at all. Throws RuntimeException when the folder is not writable. */
+function door_settings_write(array $s): void
+{
+    $dir = door_settings_dir();
+    if (!is_dir($dir)) { @mkdir($dir, 0770, true); }
+    if (is_dir($dir) && !is_file($dir . '/.htaccess')) {
+        @file_put_contents($dir . '/.htaccess',
+            "# Door Control settings: never served, only read by includes/door-lib.php\n"
+            . "<IfModule mod_authz_core.c>\n  Require all denied\n</IfModule>\n"
+            . "<IfModule !mod_authz_core.c>\n  Order allow,deny\n  Deny from all\n</IfModule>\n");
+    }
+    $json = json_encode($s, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_THROW_ON_ERROR);
+    $tmp  = $dir . '/settings-' . bin2hex(random_bytes(4)) . '.php';
+    $body = DOOR_SETTINGS_GUARD . $json . "\n";
+    if (@file_put_contents($tmp, $body) !== strlen($body) || !@rename($tmp, $dir . '/settings.php')) {
+        @unlink($tmp);
+        throw new RuntimeException('The uploads/door folder is not writable.');
+    }
+}
+
+/** What the Settings tab shows. The Comm Key itself is never sent, only whether there is one. */
+function door_settings_form(): array
+{
+    $c = door_raw_settings();
+    return ['host' => (string) ($c['host'] ?? ''), 'port' => (int) ($c['port'] ?? DOOR_PORT), 'hasKey' => (int) ($c['comm_key'] ?? 0) !== 0,
+            'seconds' => max(1, min(DOOR_SECONDS_MAX, (int) ($c['open_seconds'] ?? DOOR_SECONDS) ?: DOOR_SECONDS)),
+            'name' => trim((string) ($c['name'] ?? '')) ?: 'Office door'];
+}
+
+/**
+ * Save the Settings tab and log what changed (never the address or the key
+ * itself: everyone with Door Control reads the log). An empty Comm Key keeps
+ * the current one, 0 removes it. ['ok' => bool, 'msg', 'settings']
+ */
+function door_settings_save(PDO $pdo, string $actor, array $in): array
+{
+    $bad  = fn(string $m) => ['ok' => false, 'msg' => $m];
+    $text = fn(string $k) => is_string($in[$k] ?? null) ? trim($in[$k]) : '';
+    $num  = fn(string $v, int $min, int $max) => preg_match('/^[0-9]{1,9}$/D', $v) && (int) $v >= $min && (int) $v <= $max;
+
+    $host = $text('host');
+    if ($host === '') { return $bad('Type the device\'s address first.'); }
+    if (!door_valid_host($host)) { return $bad('The address is an IP address or host name only, such as 203.0.113.10: no http://, spaces or port.'); }
+    if (!$num($text('port'), 1, 65535)) { return $bad('The port is a number from 1 to 65535 (usually ' . DOOR_PORT . ').'); }
+    if (!$num($text('seconds'), 1, DOOR_SECONDS_MAX)) { return $bad('The door can stay unlocked for 1 to ' . DOOR_SECONDS_MAX . ' seconds.'); }
+    $key = $text('comm_key');
+    if ($key !== '' && !$num($key, 0, 999999999)) { return $bad('The Comm Key is a number, as shown in the device menu.'); }
+    $name = trim((string) preg_replace('/\s+/u', ' ', $text('name')));
+    if ($name === '') { return $bad('Give the door a name.'); }
+    if (mb_strlen($name) > 60) { return $bad('Keep the name to 60 characters.'); }
+
+    $was = door_raw_settings();
+    $old = door_settings_form();
+    $new = ['host' => $host, 'port' => (int) $text('port'), 'comm_key' => $key === '' ? (int) ($was['comm_key'] ?? 0) : (int) $key,
+            'open_seconds' => (int) $text('seconds'), 'name' => $name];
+
+    $changed = [];
+    if ($new['host'] !== $old['host']) { $changed[] = 'address'; }
+    if ($new['port'] !== $old['port']) { $changed[] = 'port'; }
+    if ($new['comm_key'] !== (int) ($was['comm_key'] ?? 0)) { $changed[] = 'Comm Key'; }
+    if ($new['open_seconds'] !== $old['seconds']) { $changed[] = 'unlock time ' . $old['seconds'] . 's → ' . $new['open_seconds'] . 's'; }
+    if ($new['name'] !== $old['name']) { $changed[] = 'name'; }
+    if (!$changed && door_saved() !== null) { return ['ok' => true, 'msg' => 'Nothing to save: the settings are already like that.', 'settings' => $old]; }
+
+    try {
+        door_settings_write($new);
+    } catch (RuntimeException $e) {
+        error_log('[wedo door] ' . $e->getMessage());
+        return $bad('The settings were NOT saved: this server could not write to the uploads/door folder.');
+    }
+    door_log_add($pdo, $actor, 'ok', $changed ? 'Changed: ' . implode(', ', $changed) : 'Copied from config.local.php', '', 0, 'settings');
+    return ['ok' => true, 'msg' => 'Settings saved.', 'settings' => door_settings_form()];
+}
+
 /**
  * The device this server controls, or null when none is set up here:
  * ['host', 'port', 'key' (Comm Key, 0 = none), 'seconds', 'name'].
  */
 function door_config(): ?array
 {
-    $c = wd_local_config()['door'] ?? [];
-    if (!is_array($c)) { $c = []; }
+    $c = door_raw_settings();
     $env = function ($name, $fallback) {
         $v = getenv($name);
         return ($v === false || $v === '') ? $fallback : $v;
     };
     $host = trim((string) $env('WEDO_DOOR_HOST', $c['host'] ?? ''));
-    // an address or a host name, nothing else (it goes into a socket address)
-    if ($host === '' || !preg_match('/^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/', $host)) { return null; }
+    if (!door_valid_host($host)) { return null; }
     $port = (int) $env('WEDO_DOOR_PORT', $c['port'] ?? DOOR_PORT);
     if ($port < 1 || $port > 65535) { $port = DOOR_PORT; }
     $secs = (int) $env('WEDO_DOOR_SECONDS', $c['open_seconds'] ?? DOOR_SECONDS);
@@ -473,7 +598,7 @@ function door_status(): array
 {
     $c = door_config();
     if (!$c) {
-        return ['state' => 'unset', 'msg' => 'No door device is set up on this server yet. Add the \'door\' entry to config.local.php.'];
+        return ['state' => 'unset', 'msg' => 'No door device is set up on this server yet. Someone with the "Door device settings" right can add it on the Settings tab.'];
     }
     $out = ['name' => $c['name'], 'seconds' => $c['seconds']];
     $t0 = microtime(true);
@@ -487,7 +612,7 @@ function door_status(): array
         return $out;
     } catch (DoorException $e) {
         if ($e->kind === 'auth') {
-            return $out + ['state' => 'auth', 'msg' => 'The device is online but rejected the Comm Key. Check \'comm_key\' in config.local.php against the device menu.'];
+            return $out + ['state' => 'auth', 'msg' => 'The device is online but rejected the Comm Key. Check it on the Settings tab against the device menu (Comm. > PC Connection).'];
         }
         return $out + ['state' => 'offline', 'msg' => $e->getMessage() . ' It may be switched off, off the network, or this server may not be allowed to reach it.'];
     }
@@ -597,7 +722,7 @@ function door_rename(PDO $pdo, string $actor, int $uid, string $userId, string $
     return ['ok' => true, 'msg' => 'Name changed on the device.', 'name' => $name];
 }
 
-/** Write one try to door_log ($action: unlock | rename | add | restart). */
+/** Write one try to door_log ($action: unlock | rename | add | restart | settings). */
 function door_log_add(PDO $pdo, string $actor, string $result, string $detail, string $note, int $seconds, string $action = 'unlock'): void
 {
     $now = (new DateTimeImmutable('now', new DateTimeZone('Asia/Manila')))->format('Y-m-d H:i:s');
@@ -682,7 +807,7 @@ function door_log_rows(PDO $pdo, int $limit = 30): array
     $out = [];
     foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) {
         $out[] = ['id' => (int) $r['id'], 'who' => $r['name'] !== '' ? $r['name'] : $r['EmpID'], 'ok' => $r['Result'] === 'ok',
-                  'action' => in_array($r['Action'], ['rename', 'add', 'restart'], true) ? $r['Action'] : 'unlock', 'detail' => (string) $r['Detail'], 'note' => (string) $r['Note'], 'seconds' => (int) $r['Seconds'],
+                  'action' => in_array($r['Action'], ['rename', 'add', 'restart', 'settings'], true) ? $r['Action'] : 'unlock', 'detail' => (string) $r['Detail'], 'note' => (string) $r['Note'], 'seconds' => (int) $r['Seconds'],
                   'at' => date('M j, Y g:i:s A', strtotime($r['CreatedAt']))];
     }
     return $out;
