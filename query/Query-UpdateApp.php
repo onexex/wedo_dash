@@ -170,6 +170,14 @@
                         $diff      = date_diff($date1, $date2);
                         $DayDur    = $diff->format("%a");
                         // }
+
+                        // leave that uses credits needs that year's credits to be set up first
+                        require_once __DIR__ . '/../includes/leave-credit-lib.php';
+                        $lcBlock = lc_leave_block($pdo, $EmplID, $leaveType, $datestart, $dateend, true);
+                        if ($lcBlock !== null) {
+                            echo json_encode(array("error" => $lcBlock));
+                            return;
+                        }
                         
                         if ($EmplID == "WeDoinc-0003" && $leaveType == 34) { // for terminal leave function
                             $sql = "SELECT SUM(LDuration) as SumOfDur FROM hleavesbd WHERE LType=12 AND Lstatus=4";

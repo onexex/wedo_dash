@@ -109,7 +109,7 @@ die("ERROR: Could not connect. " . $e->getMessage());
     <link rel="stylesheet" href="assets/css/wedo-theme.css?v=<?php echo @filemtime('assets/css/wedo-theme.css'); ?>">
 
     <script type="text/javascript" src="assets/js/script.js"></script>
-    <script type="text/javascript" src="assets/js/script-notifications.js"></script>
+    <script type="text/javascript" src="assets/js/script-notifications.js?v=<?php echo @filemtime('assets/js/script-notifications.js'); ?>"></script>
 
     <style type="text/css">
         /* reason box stays hidden until DisApprove is clicked (JS toggles .rsn<id>) */

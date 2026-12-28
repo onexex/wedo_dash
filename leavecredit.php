@@ -220,6 +220,7 @@
 			<b>The <?php echo $lcYear; ?> leave year hasn't started.</b>
 			Everyone's remaining credit is still what was left from <?php echo $lcYear - 1; ?>.
 			Click <b>Start <?php echo $lcYear; ?> leave year</b> to enter each employee's <?php echo $lcYear; ?> leave credit.
+			Until then, <?php echo $lcYear; ?> leave that uses credits can't be filed or approved.
 		</div>
 	</div>
 	<?php elseif ($lcManage && $lcStarted): ?>
@@ -239,7 +240,7 @@
 		<div>
 			<b><?php echo count($lcMissing); ?> active <?php echo count($lcMissing) === 1 ? 'employee has' : 'employees have'; ?> no leave credits</b>
 			(<?php echo $lcE(implode(', ', array_map(function ($m) { return $m['EmpFN'] . ' ' . $m['EmpLN']; }, $lcMissing))); ?>),
-			so their paid leave is approved without pay. Use <b>Add employee</b> to give them a leave credit.
+			so leave that uses credits can't be filed or approved for them. Use <b>Add employee</b> to give them a leave credit.
 		</div>
 	</div>
 	<?php endif; ?>

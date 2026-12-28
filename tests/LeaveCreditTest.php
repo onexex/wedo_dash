@@ -9,6 +9,8 @@ use Wedo\Tests\Support\AppTestCase;
  *   includes/leave-credit-lib.php    rules (reset, edit, add)
  *   query/leavecredit-action.php     start_year / save (gated + token)
  *   leavecredit.php                  the screen
+ *   query/Query-insertalas.php       filing is refused until the year's credits are set
+ *   query/Query-UpdateApp.php        so is HR approval
  */
 final class LeaveCreditTest extends AppTestCase
 {
@@ -148,6 +150,99 @@ final class LeaveCreditTest extends AppTestCase
         $this->assertSame(422, $this->action(['action' => 'save', 'emp' => self::EMP, 'cth' => '12', 'ct' => '12'])['status']);
         $this->assertSame(422, $this->action(['action' => 'save', 'emp' => 'NOPE', 'cth' => '12', 'ct' => '12'])['status']);
         $this->assertNull($this->credit('NOPE'));
+    }
+
+    // ------------------------------------------------------------------ leave needs the year's credits
+
+    /** The supervisor files for the employee (no 8:30 AM cutoff); returns the message shown. */
+    private function file(string $start, string $end, int $type = 24): string
+    {
+        $res = $this->request('query/Query-insertalas.php', [], [
+            'target_empid' => self::EMP, 'leavetype' => $type, 'leave_subcategory' => $type, 'leavedur' => 1, 'leavepay' => 1,
+            'lstarts' => $start, 'lenddate' => $end, 'lfdates' => date('F d, Y'), 'lcredit' => '2.5', 'reason' => 'test',
+        ], $this->hr() + ['EmpISID' => 'N/A']);
+        $this->assertNoPhpErrors($res['body']);
+        return trim($res['body']);
+    }
+
+    /** HR approves a one-day leave that is waiting; returns the decoded reply. */
+    private function approve(string $date, int $type = 24): array
+    {
+        $db = self::db();
+        $db->prepare("INSERT INTO hleaves (EmpID, EmpSID, LType, LStart, LEnd, LDuration, LStatus) VALUES (?, ?, ?, ?, ?, 1, 2)")
+            ->execute([self::EMP, self::ADMIN, $type, $date, $date]);
+        $id = (int) $db->lastInsertId();
+        $db->prepare("INSERT INTO hleavesbd (FID, EmpID, EmpSID, LType, LStart, LEnd, LDuration, LStatus) VALUES (?, ?, ?, ?, ?, ?, 600, 2)")
+            ->execute([$id, self::EMP, self::ADMIN, $type, $date, $date]);
+
+        $res = $this->request('query/Query-UpdateApp.php', ['ntype' => 'HL', 'id' => $id], [], $this->hr());
+        $this->assertNoPhpErrors($res['body']);
+        return ['json' => json_decode($res['body'], true),
+                'status' => (int) $this->row('SELECT LStatus FROM hleaves WHERE LeaveID = ?', [$id])['LStatus']];
+    }
+
+    public function testLeaveCannotBeFiledUntilTheYearIsStarted(): void
+    {
+        $y = (int) date('Y');
+        foreach ([22, 24, 30, 38] as $type) {
+            $this->assertStringContainsString("The $y leave credits are not set yet", $this->file("$y-06-15", "$y-06-15", $type));
+        }
+        // a type that doesn't use credits goes on to the next check (the fixture has no schedule)
+        $this->assertStringContainsString('Missing Schedule', $this->file("$y-06-15", "$y-06-15", 26));
+
+        $this->startYear([self::ADMIN => '15', self::EMP => '12']);
+        $this->assertStringContainsString('Missing Schedule', $this->file("$y-06-15", "$y-06-15"));
+        $this->assertSame([], $this->rows('SELECT * FROM hleaves'));
+    }
+
+    public function testLeaveRunningIntoAnUnstartedYearIsRefused(): void
+    {
+        $y = (int) date('Y');
+        $this->startYear([self::ADMIN => '15', self::EMP => '12']);
+
+        $msg = $this->file("$y-12-31", ($y + 1) . '-01-02');
+        $this->assertStringContainsString('The ' . ($y + 1) . ' leave credits are not set yet', $msg);
+        $this->assertStringContainsString("You can still file the $y days on their own", $msg);
+    }
+
+    public function testLastYearsLeaveCanStillBeFiledAndApproved(): void
+    {
+        $date = ((int) date('Y') - 1) . '-12-29';
+        $this->assertStringContainsString('Missing Schedule', $this->file($date, $date));
+
+        $res = $this->approve($date);
+        $this->assertArrayNotHasKey('error', $res['json']);
+        $this->assertSame(9, $res['status']);
+        $this->assertEquals(1.5, $this->credit(self::EMP)['CT']);
+    }
+
+    public function testLeaveCannotBeApprovedUntilTheYearIsStarted(): void
+    {
+        $date = date('Y') . '-06-15';
+        $res = $this->approve($date);
+        $this->assertStringContainsString('leave credits are not set yet', $res['json']['error']);
+        $this->assertSame(2, $res['status'], 'still waiting for HR');
+        $this->assertEquals(2.5, $this->credit(self::EMP)['CT']);
+
+        $this->startYear([self::ADMIN => '15', self::EMP => '12']);
+        $res = $this->approve($date);
+        $this->assertArrayNotHasKey('error', $res['json']);
+        $this->assertSame(9, $res['status']);
+        $this->assertEquals(['CT' => 11, 'CTH' => 12], $this->credit(self::EMP));
+    }
+
+    public function testAnEmployeeWithNoCreditRowIsRefused(): void
+    {
+        self::db()->exec("DELETE FROM credit WHERE EmpID = '" . self::EMP . "'");
+        $this->startYear([self::ADMIN => '15']);
+        $date = date('Y') . '-06-15';
+
+        $this->assertStringContainsString('No leave credits have been set', $this->file($date, $date));
+        $res = $this->approve($date);
+        $this->assertStringContainsString('has no leave credits yet', $res['json']['error']);
+        $this->assertSame(2, $res['status']);
+        // bereavement doesn't use credits
+        $this->assertArrayNotHasKey('error', $this->approve($date, 26)['json']);
     }
 
     // ------------------------------------------------------------------ access
