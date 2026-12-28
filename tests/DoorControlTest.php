@@ -22,6 +22,7 @@ final class DoorControlTest extends AppTestCase
     /** @var resource|null */
     private $device = null;
     private string $seen = '';
+    private string $dir = '';
 
     public static function setUpBeforeClass(): void
     {
@@ -36,13 +37,17 @@ final class DoorControlTest extends AppTestCase
         putenv('WEDO_DOOR_PORT');
         putenv('WEDO_DOOR_KEY');
         putenv('WEDO_DOOR_SECONDS=5');
+        $this->dir = $this->seen . '.settings';   // never this machine's own uploads/door/
+        putenv('WEDO_DOOR_DIR=' . $this->dir);
     }
 
     protected function tearDown(): void
     {
         if ($this->device) { proc_terminate($this->device); proc_close($this->device); $this->device = null; }
         @unlink($this->seen);
-        foreach (['WEDO_DOOR_HOST', 'WEDO_DOOR_PORT', 'WEDO_DOOR_KEY', 'WEDO_DOOR_SECONDS'] as $v) { putenv($v); }
+        foreach (['settings.php', '.htaccess'] as $f) { @unlink($this->dir . '/' . $f); }
+        @rmdir($this->dir);
+        foreach (['WEDO_DOOR_HOST', 'WEDO_DOOR_PORT', 'WEDO_DOOR_KEY', 'WEDO_DOOR_SECONDS', 'WEDO_DOOR_DIR'] as $v) { putenv($v); }
         parent::tearDown();
     }
 
@@ -550,6 +555,123 @@ final class DoorControlTest extends AppTestCase
         $row = $this->row("SELECT Result, Detail FROM door_log WHERE Action = 'restart'");
         $this->assertSame('ok', $row['Result']);
         $this->assertStringContainsString('without confirming', $row['Detail']);
+    }
+
+    // ------------------------------------------------------------------ settings
+
+    private const SETTINGS = ['action' => 'settings', 'host' => '127.0.0.1', 'port' => '4370', 'comm_key' => '765432', 'seconds' => '7', 'name' => 'Front door'];
+
+    private function grantSettings(string $emp): void
+    {
+        $this->grant($emp);
+        self::db()->prepare("UPDATE accessrights SET doorset = 2 WHERE EmpID = ?")->execute([$emp]);
+    }
+
+    /** Let the saved settings decide, not the test's env. */
+    private function noEnv(): void
+    {
+        foreach (['WEDO_DOOR_HOST', 'WEDO_DOOR_PORT', 'WEDO_DOOR_KEY', 'WEDO_DOOR_SECONDS'] as $v) { putenv($v); }
+    }
+
+    public function testSettingsNeedTheirOwnRightOnTopOfDoorControl(): void
+    {
+        $this->assertSame(401, $this->act(null, self::SETTINGS)[0]);
+        $this->grant(self::ADMIN);   // Door Control only
+        $this->assertSame(403, $this->act($this->as(self::ADMIN), self::SETTINGS)[0]);
+        $body = $this->request('door.php', [], [], $this->as(self::ADMIN))['body'];
+        $this->assertNoPhpErrors($body);
+        $this->assertNull($this->dom($body)->query("//*[@id='doorTabSet' or @id='doorSet']")->item(0), 'no Settings tab without the right');
+
+        // the settings right without Door Control opens nothing
+        self::db()->prepare("UPDATE accessrights SET doorset = 2 WHERE EmpID = ?")->execute([self::EMP]);
+        $this->assertSame(403, $this->act($this->as(self::EMP), self::SETTINGS)[0]);
+
+        $this->grantSettings(self::ADMIN);
+        $this->assertSame(419, $this->act($this->as(self::ADMIN), self::SETTINGS, 'not-the-token')[0]);
+        $this->assertFileDoesNotExist($this->dir . '/settings.php');
+        $this->assertSame([], $this->log());
+
+        $rights = $this->request('searchaccessrights.php', ['q' => self::EMP], [], $this->asAdmin())['body'];
+        $this->assertNotNull($this->dom($rights)->query("//*[@data-sensitive='1' and (@id='doorset' or .//*[@id='doorset'])]")->item(0));
+    }
+
+    public function testSavedSettingsAreTheOnesUsedToOpenTheDoor(): void
+    {
+        $this->device();
+        $port = getenv('WEDO_DOOR_PORT');
+        $this->noEnv();
+        $this->grantSettings(self::ADMIN);
+        [$code, $j] = $this->act($this->as(self::ADMIN), ['port' => $port, 'comm_key' => (string) self::KEY] + self::SETTINGS);
+        $this->assertSame(200, $code, json_encode($j));
+        $this->assertSame(['host' => '127.0.0.1', 'port' => (int) $port, 'hasKey' => true, 'seconds' => 7, 'name' => 'Front door'], $j['settings']);
+
+        [, $j] = $this->act($this->as(self::ADMIN), ['action' => 'status']);
+        $this->assertSame(['online', 'Front door', 7], [$j['device']['state'], $j['device']['name'], $j['device']['seconds']]);
+        $this->assertSame(200, $this->act($this->as(self::ADMIN), ['action' => 'unlock'])[0]);
+        $this->assertSame(['unlock 70'], $this->released());
+    }
+
+    public function testTheCommKeyIsKeptWhenLeftBlankAndNeverShown(): void
+    {
+        $this->noEnv();
+        $this->grantSettings(self::ADMIN);
+        $me = $this->as(self::ADMIN);
+        [$code, $j] = $this->act($me, self::SETTINGS);
+        $this->assertSame(200, $code);
+        $this->assertStringNotContainsString('765432', json_encode($j));
+
+        [$code, $j] = $this->act($me, ['comm_key' => '', 'host' => 'door.example.net', 'seconds' => '5'] + self::SETTINGS);
+        $this->assertSame(200, $code);
+        $c = door_config();
+        $this->assertSame(['door.example.net', 765432, 5], [$c['host'], $c['key'], $c['seconds']]);
+
+        $body = $this->request('door.php', [], [], $me)['body'];
+        $this->assertNoPhpErrors($body);
+        $this->assertStringNotContainsString('765432', $body);
+        $x = $this->dom($body);
+        $this->assertSame('door.example.net', $x->query("//input[@id='doorSetHost']")->item(0)->getAttribute('value'));
+        $this->assertFalse($x->query("//input[@id='doorSetKey']")->item(0)->hasAttribute('value'));
+
+        // saving the same again changes and logs nothing
+        [$code, $j] = $this->act($me, ['comm_key' => '', 'host' => 'door.example.net', 'seconds' => '5'] + self::SETTINGS);
+        $this->assertSame(200, $code);
+        $this->assertStringContainsString('Nothing to save', $j['msg']);
+
+        [$code, $j] = $this->act($me, ['comm_key' => '0', 'host' => 'door.example.net', 'seconds' => '5'] + self::SETTINGS);
+        $this->assertSame([200, false, 0], [$code, $j['settings']['hasKey'], door_config()['key']]);
+
+        // the log says what changed, not the address or the key
+        $log = $this->rows("SELECT EmpID, Action, Result, Detail FROM door_log ORDER BY id");
+        $this->assertCount(3, $log);
+        $this->assertSame([self::ADMIN, 'settings', 'ok', 'Changed: address, unlock time 7s → 5s'], array_values($log[1]));
+        $this->assertSame('Changed: Comm Key', $log[2]['Detail']);
+        $this->assertSame('settings', $j['log'][0]['action']);
+        $this->assertStringNotContainsString('765432', json_encode($log));
+    }
+
+    public function testBadSettingsAreRefusedAndTheOldOnesStay(): void
+    {
+        $this->noEnv();
+        $this->grantSettings(self::ADMIN);
+        $this->assertSame(200, $this->act($this->as(self::ADMIN), self::SETTINGS)[0]);
+        $before = file_get_contents($this->dir . '/settings.php');
+        foreach ([['host' => ''], ['host' => 'http://1.2.3.4'], ['host' => '1.2.3.4:4370'], ['host' => 'a b'], ['port' => '0'], ['port' => '70000'], ['port' => 'x'],
+                  ['seconds' => '0'], ['seconds' => '16'], ['comm_key' => 'abc'], ['comm_key' => '-1'], ['name' => ' '], ['name' => str_repeat('x', 61)]] as $bad) {
+            [$code, $j] = $this->act($this->as(self::ADMIN), $bad + self::SETTINGS);
+            $this->assertSame(422, $code, json_encode($bad));
+            $this->assertNotSame('', $j['msg']);
+        }
+        $this->assertSame($before, file_get_contents($this->dir . '/settings.php'));
+        $this->assertCount(1, $this->log());
+    }
+
+    /** The file sits under the web root: even where .htaccess is ignored, opening it runs PHP that shows nothing. */
+    public function testTheSettingsFileShowsNothingWhenOpened(): void
+    {
+        door_settings_write(['host' => '10.0.0.9', 'port' => 4370, 'comm_key' => 765432, 'open_seconds' => 5, 'name' => 'x <?php echo 1; ?>']);
+        $this->assertSame('x <?php echo 1; ?>', door_saved()['name']);
+        $this->assertStringContainsString('denied', file_get_contents($this->dir . '/.htaccess'));
+        $this->assertSame('', trim((string) shell_exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($this->dir . '/settings.php'))));
     }
 
     // ------------------------------------------------------------------ protocol

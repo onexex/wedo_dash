@@ -62,14 +62,16 @@
  * WEDO_SUB_VAULT_KEY wins over this. No key = the vault says it is locked.
  *
  * Door Control (Management, see includes/door-lib.php): 'door' is the ZKTeco
- * biometric device that drives the office door's magnetic lock.
+ * biometric device that drives the office door's magnetic lock. Easier: leave it
+ * out and use Door Control > Settings (the `doorset` access right). Once saved
+ * there, uploads/door/settings.php is used and this entry is ignored.
  *   host          the device's address (this server must be able to reach it)
  *   port          4370 unless changed on the device
  *   comm_key      the device's Comm Key (its menu: Comm. > PC Connection); a
  *                 number, 0 = none. Secret: it opens the door. Never commit it.
  *   open_seconds  how long the lock stays released (default 5, at most 15)
  *   name          shown on the page (default "Office door")
- * No 'door' entry = the page says no device is set up. Needs
+ * Neither = the page says no device is set up. Needs
  * sql/2026-11-11-add-door-control.sql on this server's database.
  * -------------------------------------------------------------------------- */
 return [
