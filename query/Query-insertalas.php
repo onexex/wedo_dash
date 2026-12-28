@@ -96,6 +96,16 @@
       $ifLacking=0;
     }
 
+    // leave that uses credits needs that year's credits to be set up first
+    {
+      require_once __DIR__ . '/../includes/leave-credit-lib.php';
+      $lcBlock = lc_leave_block($pdo, $id, $_POST['leavetype'], $start, $end);
+      if ($lcBlock !== null) {
+        echo $lcBlock;
+        return;
+      }
+    }
+
        {//get the leave credit (15 or 10)
           $varTH=0;
           $varCT=0;

@@ -11,6 +11,9 @@
 /** Highest leave credit accepted for one employee in one year. */
 const LC_MAX_CREDIT = 365;
 
+/** Leave types paid from credit: Vacation, Emergency, Medical, Force Majeure (as in Query-UpdateApp.php). */
+const LC_CREDIT_TYPES = [22, 24, 30, 38];
+
 function lc_right(PDO $pdo, $col) {
     if (empty($_SESSION['id']) || $_SESSION['id'] == '0') { return false; }
     try {
@@ -76,6 +79,36 @@ function lc_pending_before(PDO $pdo, $year) {
     $st = $pdo->prepare("SELECT COUNT(*) FROM hleaves WHERE LStatus IN (1,2) AND LStart < :d");
     $st->execute([':d' => sprintf('%04d-01-01', (int) $year)]);
     return (int) $st->fetchColumn();
+}
+
+/**
+ * Why a leave can't be filed (or, with $approving, approved) yet, or null when
+ * it can. A leave type that uses credits needs:
+ *   - every year it touches to be started, or its days would come out of the
+ *     old year's credit (years already over are not checked: they can no
+ *     longer be started);
+ *   - the employee to have a credit row.
+ */
+function lc_leave_block(PDO $pdo, $emp, $type, $start, $end, $approving = false) {
+    if (!in_array((int) $type, LC_CREDIT_TYPES, true)) { return null; }
+
+    $first = (int) date('Y', strtotime((string) $start));
+    $last  = max($first, (int) date('Y', strtotime((string) $end)));
+    for ($y = max($first, (int) date('Y')); $y <= $last; $y++) {
+        if (lc_year_record($pdo, $y)) { continue; }
+        if ($approving) {
+            return "The $y leave credits are not set yet. Start the $y leave year in Leave Credit Viewer first, then approve this leave.";
+        }
+        return "The $y leave credits are not set yet, so leave dated $y can't be filed. Please ask HR to start the $y leave year first."
+            . ($first < $y ? ' You can still file the ' . ($y - 1) . ' days on their own.' : '');
+    }
+
+    $st = $pdo->prepare("SELECT 1 FROM credit WHERE EmpID = :id");
+    $st->execute([':id' => $emp]);
+    if ($st->fetchColumn()) { return null; }
+    return $approving
+        ? 'This employee has no leave credits yet. Add them in Leave Credit Viewer first, then approve this leave.'
+        : 'No leave credits have been set for this employee yet. Please ask HR to add them first.';
 }
 
 function lc_log(PDO $pdo, $emp, $year, $action, $old, $ct, $cth, $actor) {

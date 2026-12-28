@@ -180,7 +180,8 @@ $(document).ready(function () {
       });
     }
      if (res[0] == "HL") {
-      $(this).prop("disabled", true);
+      var btn = $(this);
+      btn.prop("disabled", true);
       $.ajax({
         url: "query/Query-UpdateApp.php?ntype=HL&id=" + res[1],
         method: "post",
@@ -190,6 +191,14 @@ $(document).ready(function () {
             // alert(data);
             // return false;
             
+          // refused (e.g. the year's leave credits aren't set yet): say why, nothing was approved
+          if (data.error) {
+            $("#modalWarning").modal("toggle");
+            $("#modalWarning .alert").text(data.error);
+            btn.prop("disabled", false);
+            return;
+          }
+
           var text = "";
           if (data.uid == 1) {
             if (data.dd == "35") {
